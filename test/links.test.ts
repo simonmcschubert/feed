@@ -50,6 +50,10 @@ describe('addresses', () => {
     assert.equal(linkKey('https://example.com/post?b=1&tag=b&a=2&tag=a'), 'example.com/post?a=2&b=1&tag=b&tag=a');
     assert.equal(parseLink('https://letter.substack.com/p/post?r=2bjtip&s=w&utm_medium=ios').key, 'letter.substack.com/p/post');
     assert.equal(linkKey('https://www.letter.com/p/post?r=2bjtip&showWelcome=true', 'substack'), 'letter.com/p/post');
+    // Only on a Substack post; si only YouTube's (videos match by their id).
+    assert.equal(linkKey('https://letter.com/edition?s=1&r=2', 'substack'), 'letter.com/edition?r=2&s=1');
+    assert.equal(linkKey('https://letter.substack.com/archive?s=new'), 'letter.substack.com/archive?s=new');
+    assert.notEqual(linkKey('https://example.com/lookup?si=1'), linkKey('https://example.com/lookup?si=2'));
     for (const refused of ['', '   ', 'ftp://example.com/file', 'javascript:alert(1)', 'mailto:someone@example.com', 'file:///etc/passwd',
       'data:text/html,<p>hi</p>', 'https://', 'not a link at all', `https://example.com/${'a'.repeat(5000)}`]) {
       assert.throws(() => parseLink(refused), ValidationError, refused);
@@ -270,6 +274,25 @@ describe('adding links', () => {
     assert.equal(post.url, `${web.url}/p/five`);
     const requests = web.requests.length;
     assert.deepEqual([(await add(`${web.url}/p/five?r=2bjtip&s=w&utm_medium=ios`)).id, web.requests.length], [post.id, requests]);
+  });
+
+  test('a feed taken for a Substack because it mentions one: its editions that differ in s stay apart', async () => {
+    substack(); // its page mentions substackcdn.com, so it is followed as a Substack
+    web.pages.set('/blog/feed', [200, 'application/xml', rss([['Edition 1', 'x', 'Fri, 13 Nov 2026 10:00:00 GMT', LONG]]).replace(/\{web\}\/p\/x/g, '{web}/edition?s=1')]);
+    await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
+    const [edition] = await feed.items();
+    assert.equal(edition.url, `${web.url}/edition?s=1`);
+    web.pages.set('/edition?s=2', [200, 'text/html', ARTICLE]);
+    const second = await add(`${web.url}/edition?s=2`);
+    assert.deepEqual([second.existing, second.id === edition.id], [false, false]);
+  });
+
+  test('an article being saved, added again: Save makes its summary, no second one is asked for', async () => {
+    substack();
+    await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
+    const [post] = await feed.items();
+    feed.feed.store.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'saving', 0, ?)", [post.id, clock.now()]);
+    assert.deepEqual([(await add(post.url)).id, feed.feed.store.query('SELECT item_id FROM article_asks')], [post.id, []]);
   });
 
   test('two pages that differ in a parameter some sites use for content are two items, also when they mention Substack', async () => {

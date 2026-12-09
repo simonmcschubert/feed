@@ -719,13 +719,15 @@ export class Store {
   }
 
   /** Saves a summary made for an ask from the reader at `askedAt` (or by
-   * itself, null). An ask that came while it was made stays. */
+   * itself, null). An ask that came while it was made stays, but one for the
+   * default template while one was made by itself (with that template). */
   summaryMade(id: number, askedAt: number | null, summary: string, templateName: string): void {
+    const answered = '(asked_at IS :asked OR (:asked IS NULL AND template_id IS NULL))';
     this.run(
-      'UPDATE videos SET summary = ?, summary_template = ?, summary_error = NULL, tries = 0,' +
-        ' template_id = CASE WHEN asked_at IS ? THEN NULL ELSE template_id END,' +
-        ' asked_at = CASE WHEN asked_at IS ? THEN NULL ELSE asked_at END WHERE item_id = ?',
-      [summary, templateName, askedAt, askedAt, id],
+      'UPDATE videos SET summary = :summary, summary_template = :template, summary_error = NULL, tries = 0,' +
+        ` template_id = CASE WHEN ${answered} THEN NULL ELSE template_id END,` +
+        ` asked_at = CASE WHEN ${answered} THEN NULL ELSE asked_at END WHERE item_id = :id`,
+      { summary, template: templateName, asked: askedAt, id },
     );
   }
 

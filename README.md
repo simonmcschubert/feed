@@ -203,8 +203,8 @@ A link already in Feed, from a source or added before, is not added again:
 Feed selects the item that has it. Two YouTube links are the same when they
 name the same video; two article links when they match without `www.`, the
 part after `#` and tracking parameters (`utm_…`, `fbclid` and the like;
-also Substack's share parameters `r` and `s` on `*.substack.com` and for
-posts of a Substack followed in Feed).
+also Substack's share parameters `r` and `s` on Substack posts, `/p/…` on
+`*.substack.com` or of a Substack followed in Feed).
 Nothing is added for a page that cannot be reached, is not a web page, has
 no article text, or is on a local or private address.
 

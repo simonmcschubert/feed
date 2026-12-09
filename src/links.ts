@@ -28,10 +28,11 @@ export interface Added {
 }
 
 // Parameters that say where a link was shared from, not what it shows. Names
-// that some sites use for content (ref, source, r, s) only on platforms known
-// to use them for sharing.
-const TRACKING = /^(utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|_bhlid|ref_src|ref_url|si|triedredirect)$/i;
-const PLATFORM_TRACKING: Record<string, RegExp> = { substack: /^(r|s|showwelcome)$/i };
+// that some sites use for content (ref, source, si, r, s) stay, but Substack's
+// r and s on its posts.
+const TRACKING = /^(utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|_bhlid|ref_src|ref_url|triedredirect)$/i;
+const SUBSTACK_TRACKING = /^(r|s|showwelcome)$/i;
+const SUBSTACK_POST = /^\/p\/[^/]+\/?$/;
 // Schemes that are no web address, typed without //.
 const NOT_WEB = /^(mailto|javascript|data|file|tel|sms|about|blob|vbscript):/i;
 
@@ -59,14 +60,15 @@ export function parseLink(input: string): Link {
 }
 
 /** An article's address as links are compared: without scheme, www.,
- * trailing slash, #fragment and tracking parameters (with those of its
- * platform; a *.substack.com address is on Substack), the rest sorted by name,
- * repeated ones in their order. */
+ * trailing slash, #fragment and tracking parameters, the rest sorted by name,
+ * repeated ones in their order. Substack's share parameters are tracking on
+ * a Substack post (/p/<slug>): one on *.substack.com, or with `platform`
+ * substack (the source it was followed in). */
 export function linkKey(address: string, platform: string | null = null): string {
   const url = new URL(address);
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
-  const own = PLATFORM_TRACKING[platform ?? (host.endsWith('.substack.com') ? 'substack' : '')];
-  const params = [...url.searchParams].filter(([name]) => !TRACKING.test(name) && !own?.test(name))
+  const substack = (platform === 'substack' || host.endsWith('.substack.com')) && SUBSTACK_POST.test(url.pathname);
+  const params = [...url.searchParams].filter(([name]) => !TRACKING.test(name) && !(substack && SUBSTACK_TRACKING.test(name)))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); // stable: repeated names keep their order
   const query = new URLSearchParams(params).toString();
   const path = url.pathname.replace(/\/+$/, '');
@@ -258,14 +260,16 @@ export class Links {
    * has none, unless one is asked for already (that ask and its template
    * stay). A video waiting only because summaries are on is asked for; one
    * without captions is asked for when they come, and they are fetched
-   * again now. An article still downloading gets its summary once ready. */
+   * again now. An article still downloading gets its summary once ready;
+   * one being saved gets the summary Save makes. */
   private async existing(id: number): Promise<Added> {
     const item = this.store.item(id);
     if (item && !item.summary) {
       if (item.kind === 'video') {
         this.store.askSummaryUnlessAsked(id);
         if (!item.transcript) await this.fetchTranscript(id, item.url as string);
-      } else if (item.summary_state !== 'waiting') {
+      } else if (item.summary_state !== 'waiting' && item.save_state !== 'waiting' && item.save_state !== 'saving') {
+        // Save makes the summary of an article it is saving.
         this.store.askArticleSummary(id, null);
       }
       this.summarizer.wake();

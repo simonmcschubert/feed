@@ -151,6 +151,7 @@ test('a link added again: an article still downloading, a video in the automatic
   store.pageFetched(page, 'https://example.com/one', '<p>Page</p>');
   assert.ok(store.saveArticle(page, '<p>Clean</p>', {}, new Map()));
   assert.deepEqual([store.nextSummary()?.id, store.nextSummary()?.kind], [page, 'article']);
+  store.articleSummaryAnswered(page, store.nextSummary()!.asked_at as number, 'Summary.', 'Briefing');
   // A video waiting only because summaries are on is asked for, and stays
   // waiting when they are switched off; an ask already there keeps its template.
   const video = store.addEntries(sourceId, [{ key: 'v', title: 'V', url: 'https://www.youtube.com/watch?v=abcdefghijk', published: null, kind: 'video', content: null }]);
@@ -168,6 +169,29 @@ test('a link added again: an article still downloading, a video in the automatic
   assert.equal(store.askSummaryUnlessAsked(id), false);
   assert.equal(store.query<{ template_id: number }>('SELECT template_id FROM videos WHERE item_id = ?', [id])[0].template_id, 7);
   assert.ok(asked.asked_at > 0 && asked.template_id === null);
+  // Added again while its automatic summary is made: that summary answers the
+  // ask; when it fails, the ask stays.
+  store.summaryMade(id, store.nextSummary()!.asked_at as number, 'Explicit.', 'Briefing'); // the ask with template 7
+  const auto = store.addEntries(sourceId, [{ key: 'w', title: 'W', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb', published: null, kind: 'video', content: null }]);
+  assert.equal(auto, 1);
+  const other = store.items().find((i) => i.title === 'W')!.id as number;
+  store.transcriptFetched(other, transcript);
+  store.setSummaries(true);
+  const job = store.nextSummary()!;
+  assert.deepEqual([job.id, job.asked_at], [other, null]);
+  assert.ok(store.askSummaryUnlessAsked(other));
+  store.summaryFailed(other, null, 'limit');
+  assert.equal(store.item(other)!.summary_state, 'waiting');
+  store.setSummaries(false);
+  assert.equal(store.nextSummary()?.id, other, 'still asked for');
+  store.setSummaries(true);
+  store.run('UPDATE videos SET asked_at = NULL WHERE item_id = ?', [other]); // as before the ask
+  const again = store.nextSummary()!;
+  assert.equal(again.asked_at, null);
+  assert.ok(store.askSummaryUnlessAsked(other));
+  store.summaryMade(other, null, 'Automatic.', 'Briefing');
+  store.setSummaries(false);
+  assert.deepEqual([store.item(other)!.summary_state, store.nextSummary()], ['ready', null]);
   // A caption failure that ends after the transcript came changes nothing.
   store.transcriptFailed(id, 'No captions (yet)');
   const row = store.query<{ transcript: string | null; transcript_error: string | null }>('SELECT transcript, transcript_error FROM videos WHERE item_id = ?', [id])[0];
