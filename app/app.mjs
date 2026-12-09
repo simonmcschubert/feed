@@ -113,12 +113,15 @@ async function refreshReader() {
   const open = state.reader;
   const item = state.items.find((i) => i.id === open.id);
   if (!item) return false;
+  // Marked read or unread on another device.
+  const readChanged = Boolean(item.read_at) !== Boolean(open.read_at);
+  if (readChanged) open.read_at = item.read_at;
   let fresh;
   if (open.kind === 'video') {
     fresh = await api('GET', `/api/items/${item.id}`);
-    if (VIDEO_FIELDS.every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return false;
+    if (VIDEO_FIELDS.every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return readChanged;
   } else {
-    if (open.state === 'ready' || item.state === open.state) return false;
+    if (open.state === 'ready' || item.state === open.state) return readChanged;
     fresh = item.state === 'ready' ? await api('GET', `/api/items/${item.id}`) : item;
   }
   // Unless another item was opened in the meantime.
