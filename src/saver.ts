@@ -15,6 +15,7 @@ export const TOPIC_MODEL = 'claude-haiku-5-5';
 export const TOPIC_SECONDS = 120;
 export const GIT_SECONDS = 60; // a pull, commit or push
 export const CLONE_SECONDS = 300;
+const OWNED = 'feed-clone'; // in .git: Feed made this clone
 
 export const TOPIC_SYSTEM = `You file saved videos and articles into the topics of a personal knowledge collection.
 
@@ -68,6 +69,8 @@ export class Saver {
   private loop: Promise<void> | null = null;
   private wanted = false;
   private retry = false; // the next round tries failed saves again (once per sync)
+  private syncs = 0; // syncs so far: a failed save is tried again only after a later one
+  private failedAt = new Map<number, number>(); // item → syncs when its save failed
   private closed = false;
   private processes = new Processes();
   working: number | null = null; // the item being saved
@@ -103,7 +106,10 @@ export class Saver {
   wake(retryFailed = false): void {
     if (this.closed) return;
     this.wanted = true;
-    if (retryFailed) this.retry = true;
+    if (retryFailed) {
+      this.retry = true;
+      this.syncs++;
+    }
     if (!this.loop) {
       this.loop = this.work().finally(() => {
         this.loop = null;
@@ -137,6 +143,7 @@ export class Saver {
     const claude = this.summarizer.find();
     if (!claude) return; // they wait; Settings says why
     const retry = this.retry;
+    const syncs = this.syncs;
     this.retry = false;
     const tried = new Set<number>();
     while (!this.closed) {
@@ -145,6 +152,8 @@ export class Saver {
       tried.add(id);
       const job = this.store.saveJob(id);
       if (!job) continue;
+      // Failed while this sync ran: tried again after the next one.
+      if (job.save_state === 'failed' && (this.failedAt.get(id) ?? -1) >= syncs) continue;
       try {
         if (!this.ready(job)) continue;
         this.working = id;
@@ -159,6 +168,7 @@ export class Saver {
         const message = known ? error.message : `${(error as Error)?.message ?? error}`;
         if (!known) this.log(`save of item ${id}: ${(error as Error)?.stack ?? error}`);
         this.store.saveFailed(id, message, known && error.final);
+        this.failedAt.set(id, this.syncs);
         this.error = message;
         this.log(`save of item ${id} failed: ${message}`);
         if (!(known && error.final)) return;
@@ -280,12 +290,17 @@ export class Saver {
   private async clone(): Promise<string> {
     const { dir, remote } = this.config;
     if (fs.existsSync(path.join(dir, '.git'))) {
+      // Resetting throws away changes: only in a clone Feed made itself.
+      if (!fs.existsSync(path.join(dir, '.git', OWNED))) {
+        throw new SaveError(`${dir} is a checkout Feed did not clone; Feed resets its clone before each save, so point FEED_KNOWLEDGE_DIR at a new directory`, true);
+      }
       await this.reset(dir);
     } else {
       if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new SaveError(`${dir} is not a clone of the knowledge repo`);
       if (!remote) throw new SaveError('There is no knowledge repo to save to: set FEED_KNOWLEDGE_REMOTE');
       fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
       await this.git(['clone', '--quiet', '--', remote, dir], path.dirname(dir), { seconds: CLONE_SECONDS });
+      fs.writeFileSync(path.join(dir, '.git', OWNED), 'This clone belongs to Feed, which resets it before each save.\n');
       this.log(`knowledge: cloned ${remote} into ${dir}`);
     }
     if (!fs.existsSync(path.join(dir, 'scripts', 'index.mjs'))) throw new SaveError(`${dir} has no scripts/index.mjs; is it the knowledge repo?`);

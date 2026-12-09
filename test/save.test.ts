@@ -278,6 +278,32 @@ describe('saving to knowledge', () => {
     assert.ok(feed.logs.some((line) => line.startsWith('knowledge: push failed')), feed.logs.join('\n'));
   });
 
+  test('a save that fails while a sync runs is tried again only after the next sync', async () => {
+    fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const { Fifth } = await articles();
+    hooks.beforePush = () => feed.feed.saver.wake(true); // as a sync that finishes while the save runs
+    await feed.api('POST', `/api/items/${Fifth.id}/save`, {});
+    await feed.saved();
+    assert.equal((await item(Fifth.id)).save_attempts, 1, 'not tried again straight away');
+    hooks.beforePush = null;
+    await feed.api('POST', '/api/sync');
+    await feed.saved();
+    assert.equal((await item(Fifth.id)).save_attempts, 2);
+  });
+
+  test('Feed does not reset a checkout it did not clone', async () => {
+    const dir = feed.feed.saver.config.dir;
+    git(['clone', '--quiet', bare, dir]);
+    fs.writeFileSync(path.join(dir, 'work in progress.md'), 'mine\n');
+    const { Fifth } = await articles();
+    await feed.api('POST', `/api/items/${Fifth.id}/save`, {});
+    await feed.saved();
+    const saved = await item(Fifth.id);
+    assert.equal(saved.save_state, 'failed');
+    assert.match(saved.save_error, /a checkout Feed did not clone/);
+    assert.equal(fs.readFileSync(path.join(dir, 'work in progress.md'), 'utf8'), 'mine\n');
+  });
+
   test('a save starts from the remote: what a failed save left in the clone is not committed', async () => {
     const { Fifth, Fourth } = await articles();
     await feed.api('POST', `/api/items/${Fifth.id}/save`, {});

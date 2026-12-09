@@ -282,8 +282,9 @@ Saving an item, one at a time:
    not one of them), and two to six lowercase tags.
 3. Feed resets its clone to the repo's `main` on GitHub (`git fetch`,
    `git reset --hard`, `git clean`; it clones it the first time), so a save
-   that failed halfway leaves nothing behind. The clone is Feed's own: never
-   point `FEED_KNOWLEDGE_DIR` at a checkout you work in. It writes
+   that failed halfway leaves nothing behind. The clone is Feed's own: Feed
+   resets only a clone it made itself (it marks it in `.git/feed-clone`) and
+   refuses any other checkout. It writes
    `<Topic>/<date> <title>.md`, with
    front matter (title, kind, source, url, published, saved, topic, tags,
    auto, note, template, origin), the summary under `## Summary`, and the

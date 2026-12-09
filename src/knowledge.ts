@@ -152,10 +152,20 @@ export function parseTopicAnswer(answer: string, topics: string[]): { topic: str
 /** A summary as the file holds it: headings at ### and lower, so the file
  * has exactly two ## sections. */
 export function summaryForFile(summary: string): string {
-  let text = summary.trim().replace(/^ {0,3}#{1,2}(?=[ \t]|$)/gm, '###');
+  const lines = summary.trim().split('\n');
+  let fence: string | null = null; // the open code block's fence, as ``` or ~~~~
+  for (let i = 0; i < lines.length; i++) {
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    if (fence === null) {
+      if (mark) fence = mark;
+      else lines[i] = lines[i].replace(/^ {0,3}#{1,2}(?=[ \t]|$)/, '###');
+    } else if (mark && mark[0] === fence[0] && mark.length >= fence.length && !lines[i].trim().slice(mark.length).trim()) {
+      fence = null;
+    }
+  }
   // A code block left open would take in the ## Source text heading.
-  if ((text.match(/^ {0,3}(```|~~~)/gm) ?? []).length % 2) text += '\n```';
-  return text;
+  if (fence !== null) lines.push(fence);
+  return lines.join('\n');
 }
 
 /** A transcript as paragraphs that start with their time, as in [4:05]. */

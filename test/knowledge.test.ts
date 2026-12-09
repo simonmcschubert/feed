@@ -141,6 +141,9 @@ test('a cleaned article as Markdown: text, links, lists, quotes, code and tables
 test('summaries keep to ### headings; transcripts start each paragraph with its time', () => {
   assert.equal(summaryForFile('# A\n## B\n### C\n#### D\n#hashtag'), '### A\n### B\n### C\n#### D\n#hashtag');
   assert.equal(summaryForFile('Text\n```js\ncode'), 'Text\n```js\ncode\n```', 'a code block left open is closed');
+  assert.equal(summaryForFile('~~~~\n```\n## not a heading\n~~~~\n## After'), '~~~~\n```\n## not a heading\n~~~~\n### After', 'fences by their own mark and length');
+  assert.equal(summaryForFile('```\ncode\n```\nDone'), '```\ncode\n```\nDone', 'a closed block gets nothing added');
+  assert.equal(summaryForFile('````\n```\nstill code'), '````\n```\nstill code\n````');
   assert.equal(transcriptText({ language: 'en', auto: true, paragraphs: [[5, 'Hi\nthere.'], [3725, 'Later.']] }), '[0:05] Hi there.\n\n[1:02:05] Later.');
 });
 
