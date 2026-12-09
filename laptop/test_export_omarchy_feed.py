@@ -71,7 +71,7 @@ class ExportTest(unittest.TestCase):
         db.execute("INSERT INTO sources VALUES (1, 'youtube', 'youtube', 'youtube.com', 'Theo', 'https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA', 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFbRP3c757lWg9M-U7TyEkXA', 1, NULL, NULL)")
         db.execute("INSERT INTO sources VALUES (2, 'feed', 'substack', 'bensbites.com', 'Ben''s Bites', 'https://www.bensbites.com/', 'https://www.bensbites.com/feed', 1, NULL, NULL)")
         db.execute("INSERT INTO templates (name, prompt) VALUES ('Briefing', 'Brief.'), ('Mine', 'My own.')")
-        db.executemany("INSERT INTO settings VALUES (?, ?)", [("reader_style", "serif"), ("summaries", "on"), ("summary_template", "2"), ("templates", "added"), ("update_channel", "stable")])
+        db.executemany("INSERT INTO settings VALUES (?, ?)", [("reader_style", "book"), ("summaries", "on"), ("summary_template", "2"), ("templates", "added"), ("update_channel", "stable")])
         db.commit()
         db.close()
         self.digest = hashlib.sha256(self.db.read_bytes()).hexdigest()
@@ -98,7 +98,7 @@ class ExportTest(unittest.TestCase):
                     {"url": "https://www.bensbites.com/", "title": "Ben's Bites"},
                 ],
                 "templates": [{"name": "Briefing", "prompt": "Brief."}, {"name": "Mine", "prompt": "My own."}],
-                "settings": {"readerStyle": "serif", "summaries": True, "summaryTemplate": "Mine"},
+                "settings": {"readerStyle": "book", "summaries": True, "summaryTemplate": "Mine"},
             },
         )
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(), self.digest)
