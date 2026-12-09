@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Updates Feed on minis-1 to the newest main and restarts it:
+#   ~/.local/share/feed/deploy/deploy
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+git pull --ff-only
+npm ci --omit=dev --no-audit --no-fund
+systemctl --user daemon-reload
+systemctl --user restart feed
+sleep 2
+systemctl --user --no-pager --lines=5 status feed

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Sets up an Omarchy laptop for Feed, which runs on minis-1:
+#
+# - a "Feed" entry in the app launcher (Super+Space) that opens Feed's
+#   address as a web app;
+# - feed-open, the handler for feed-open: links, so that with Settings >
+#   Links on, videos and X links open in Omarchy's YouTube and X web apps.
+#
+# Usage: install [FEED_URL] [--import]
+#   FEED_URL  Feed's address (default: https://minis-1.taildb80ab.ts.net:8443/)
+#   --import  also copy omarchy-feed's sources, templates and settings to Feed
+#
+# Works from a checkout and piped from GitHub:
+#   curl -fsSL https://raw.githubusercontent.com/simonmcschubert/feed/main/laptop/install | bash -s -- [FEED_URL] [--import]
+# Piped, it downloads the other files from FEED_RAW_BASE (default: the same
+# place on GitHub). Running it again updates the files. Nothing runs in the
+# background.
+#
+# Everything is in main, so a download cut short runs nothing.
+
+set -euo pipefail
+
+main() {
+  local url="https://minis-1.taildb80ab.ts.net:8443/" import=0 arg
+  local base=${FEED_RAW_BASE:-https://raw.githubusercontent.com/simonmcschubert/feed/main/laptop}
+
+  fail() {
+    echo "install: $*" >&2
+    exit 1
+  }
+
+  for arg in "$@"; do
+    case $arg in
+      --import) import=1 ;;
+      -h | --help)
+        echo "Usage: install [FEED_URL] [--import]"
+        echo "  FEED_URL  Feed's address (default: $url)"
+        echo "  --import  also copy omarchy-feed's sources, templates and settings to Feed"
+        return 0
+        ;;
+      -*) fail "unknown option: $arg" ;;
+      *) url=$arg ;;
+    esac
+  done
+  [[ $url =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]] || fail "not a plain web address: $url"
+  [[ $url == */ ]] || url="$url/"
+
+  [[ $HOME != *[[:space:]\"\'\\\$\`%]* ]] || fail "HOME has spaces or quotes, which a desktop entry cannot hold: $HOME"
+  local python
+  python=$(command -v python3) || fail "python3 not found"
+  "$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail "feed-open needs Python 3.11 or newer"
+  command -v xdg-mime >/dev/null || fail "xdg-mime not found (package xdg-utils)"
+
+  # From the checkout this runs in, or downloaded when piped.
+  local here="" src=${BASH_SOURCE[0]:-}
+  if [[ ($src == */install || $src == install) && -f $src ]]; then
+    here=$(cd "$(dirname "$src")" && pwd)
+  fi
+  local tmp
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064 # expand $tmp now
+  trap "rm -rf '$tmp'" EXIT
+
+  get() {
+    if [[ -n $here ]]; then
+      cp "$here/$1" "$tmp/$1"
+    else
+      command -v curl >/dev/null || fail "curl not found"
+      curl -fsSL "$base/$1" -o "$tmp/$1" || fail "could not download $base/$1"
+    fi
+  }
+
+  get feed-open
+  get icon.png
+  [[ $import == 0 ]] || get export-omarchy-feed
+  head -n 1 "$tmp/feed-open" | grep -q python3 || fail "feed-open does not look like the script (from ${here:-$base})"
+
+  local bin="$HOME/.local/bin" apps="$HOME/.local/share/applications"
+  mkdir -p "$bin" "$apps/icons"
+  install -m 755 "$tmp/feed-open" "$bin/feed-open"
+  install -m 644 "$tmp/icon.png" "$apps/icons/Feed.png"
+
+  cat >"$apps/feed-open.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Feed link opener
+Comment=Opens videos and X links from Feed in Omarchy's web apps
+Exec=$bin/feed-open %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/feed-open;
+EOF
+
+  # As omarchy-webapp-install writes a web app's entry.
+  cat >"$apps/Feed.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Name=Feed
+Comment=Feed
+Exec=omarchy-launch-webapp $url
+Terminal=false
+Type=Application
+Icon=$apps/icons/Feed.png
+StartupNotify=true
+EOF
+  chmod 644 "$apps/feed-open.desktop" "$apps/Feed.desktop"
+
+  xdg-mime default feed-open.desktop x-scheme-handler/feed-open
+  if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$apps" || true
+  fi
+
+  echo "Installed:"
+  echo "  $apps/Feed.desktop (app launcher: Feed, opens $url)"
+  echo "  $bin/feed-open and $apps/feed-open.desktop (feed-open: links)"
+  echo "  feed-open: links go to $(xdg-mime query default x-scheme-handler/feed-open 2>/dev/null || echo '(xdg-mime did not say)')"
+  echo
+  echo "Next: open Feed (Super+Space, Feed), turn on Settings > Links, and click a video."
+  echo "The first time, Chromium asks whether to open xdg-open: tick \"Always allow\" and open."
+
+  if [[ $import == 1 ]]; then
+    echo
+    "$python" "$tmp/export-omarchy-feed" "$url"
+  fi
+}
+
+main "$@"

@@ -1,0 +1,26 @@
+# Feed on minis-1, as a systemd user service. Install (see the README):
+#   systemctl --user link ~/.local/share/feed/deploy/feed.service
+#   systemctl --user enable --now feed
+# Logs: journalctl --user -u feed
+[Unit]
+Description=Feed: newsletters, blogs and YouTube channels in one reader
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/feed
+Environment=FEED_PUBLIC_ORIGIN=https://minis-1.taildb80ab.ts.net:8443
+Environment=FEED_OWNER=simonmcschubert@github
+# Optional: CLAUDE_CONFIG_DIR (the Claude Code account summaries use),
+# FEED_SYNC_MINUTES, FEED_PORT. References only, no secrets in this repo.
+EnvironmentFile=-%h/.config/feed/env
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning src/server.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
