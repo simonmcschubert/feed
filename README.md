@@ -422,14 +422,19 @@ day, chosen against an interest profile, and the list ends there.
 - **The day's list** is made at the first look at the Discover tab that day
   (the server's local time), or after a sync if there is none yet; not by
   moving a source, nor by a shared item or link, which shows first (also
-  when the page refreshes, or another view is picked, before it shows).
-  Either way only once scoring is over: while Claude scores, or new items
-  wait to be scored, the Discover tab says the list is being made, and it
-  is made when the last batch is in, also when **Draft profile** or a
-  changed profile came in between. Without a profile or Claude Code nothing
-  can be scored, and the list is made from what was scored before; a failed
-  call ends scoring until the next sync, and the list is made from what is
-  scored. It has
+  one that comes while the page loads, and when the page refreshes, or
+  another view is picked, before it shows; **Sync** pressed meanwhile waits
+  until it shows). Either way only once scoring is over: while Claude
+  scores, or new items wait to be scored, the Discover tab says the list is
+  being made, and it is made when the last batch is in, also when **Draft
+  profile** or a changed profile came in between. Without a profile or
+  Claude Code nothing can be scored, and the list is made from what was
+  scored before. A failed call (or one whose answer has no scores) ends
+  scoring until the next sync: the Discover tab asking again, a reaction,
+  **Save** or a source moved call Claude no more, and the list is made from
+  what is scored; a changed profile is tried once more, once per change.
+  Feed keeps this in memory, so after a restart scoring is tried once more
+  too. It has
   the nine highest-scoring Discover items of the last seven days that are
   not read, reacted to, saved or in an earlier day's list. Then comes one
   **Wildcard**, so the list does not narrow down to the profile: at random,
@@ -565,7 +570,9 @@ list (the page makes it with a `POST`, so a prefetch cannot fix it), and an
 item named in the page's address (as `/share` sends it, and as another
 website could) is shown without counting as opened, so it asks Claude for
 no summary, and it makes no day's list: that waits until the Discover tab
-itself shows, also when a refresh or a key comes before the item does.
+itself shows, also when a refresh or a key comes before the item does, or
+the address changes while the page loads; **Sync**, after which the server
+makes the list, waits until the item shows.
 
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address

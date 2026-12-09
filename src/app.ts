@@ -206,6 +206,8 @@ export function createApp(deps: Deps): Hono {
   // Today's Discover list, made now when a sync has not made it yet: the
   // page asks at the first view of the Discover tab that day. While Claude
   // scores, it answers preparing, and the list is made once scoring is over.
+  // After a failed scoring call, until the next sync, asking again calls
+  // Claude no more: the list is made from what is scored.
   app.post('/api/discover', (c) => c.json(discover.today()));
 
   // {url, tier: "following" (the default) or "discover"}.

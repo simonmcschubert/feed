@@ -649,6 +649,67 @@ describe('scoring and the day’s list', () => {
 
   const answer = (scores: number[]) => JSON.stringify(scores.map((score, i) => ({ id: i + 1, score, reason: `Scored ${score}`, fits_profile: true })));
 
+  test('a failed scoring call ends scoring until the next sync: neither the Discover view asking again nor a reaction calls Claude; a changed profile tries once', async () => {
+    const store = feed.feed.store;
+    store.setProfile(PROFILE); // by hand: nothing scores yet
+    const { ids } = pool(23);
+    const day = localDate(clock.now());
+    fs.writeFileSync(path.join(bin, 'score-fail'), ''); // every call fails
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    assert.equal((await feed.api('POST', '/api/discover')).preparing, true);
+    await until(() => roles().length === 1);
+    assert.equal((await feed.api('POST', '/api/discover')).preparing, true, 'asked again while Claude scores');
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    let state = await settled();
+    assert.deepEqual(roles(), ['score']);
+    assert.equal(state.discover.error, 'Scoring failed: Claude Code: Not logged in · Please run /login');
+    assert.deepEqual([state.discover.made, state.discover.preparing], [false, false], 'made from what is scored: nothing');
+
+    // The page asks again and again (it polls while the list is being
+    // made): no call.
+    for (let i = 0; i < 5; i++) {
+      const today = await feed.api('POST', '/api/discover');
+      assert.deepEqual([today.made, today.preparing], [false, false]);
+      await settled();
+    }
+    assert.deepEqual(roles(), ['score'], 'one call until the next sync');
+    // Nor a reaction, the profile saved unchanged, or a source moved to Discover.
+    await feed.api('POST', `/api/items/${ids[0]}/reaction`, { reaction: 'dislike' });
+    await feed.api('POST', '/api/profile', { text: PROFILE });
+    const moved = store.addSource({ kind: 'feed', platform: null, site: 'moved.example', title: 'Moved', url: 'https://moved.example/', fetch_url: 'https://moved.example/feed' });
+    store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, 'moved', 'article', 'ready', 'Moved', 'https://moved.example/1', ?, '<p>x</p>')", [moved, clock.now()]);
+    await feed.api('POST', `/api/sources/${moved}/tier`, { tier: 'discover' });
+    await settled();
+    assert.deepEqual(roles(), ['score'], 'still one call');
+    store.scored(ids[22], 70, 'Scored before', true);
+    const made = await feed.api('POST', '/api/discover');
+    assert.deepEqual(made.picks.map((p: any) => p.id), [ids[22]], 'the list, from what is scored');
+    assert.equal(store.dayMade(day), true);
+
+    // The next sync tries again, once: a reaction that comes while that call
+    // fails starts no second one.
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    feed.feed.discover.wake(true); // as a sync does
+    await until(() => roles().length === 2);
+    await feed.api('POST', `/api/items/${ids[1]}/reaction`, { reaction: 'like' });
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    await settled();
+    await feed.api('POST', `/api/items/${ids[2]}/reaction`, { reaction: 'like' });
+    await settled();
+    assert.deepEqual(roles(), ['score', 'score']);
+
+    // A changed profile is a new start: one call, once per change.
+    await feed.api('POST', '/api/profile', { text: `${PROFILE}\n- Evals` });
+    await settled();
+    assert.deepEqual(roles(), ['score', 'score', 'score']);
+    assert.equal(sent('score-prompt').profile, `${PROFILE}\n- Evals`);
+    await feed.api('POST', `/api/items/${ids[3]}/reaction`, { reaction: 'like' });
+    await feed.api('POST', '/api/profile', { text: `${PROFILE}\n- Evals` });
+    state = await settled();
+    assert.equal(roles().length, 3, 'once per change');
+    assert.equal(state.discover.error, 'Scoring failed: Claude Code: Not logged in · Please run /login');
+  });
+
   test('after a sync, the list is made once the scoring round is over, also when Draft comes in between', async () => {
     const store = feed.feed.store;
     store.setProfile(PROFILE);

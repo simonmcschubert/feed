@@ -123,12 +123,16 @@ function resetSource() {
 
 // --- sync -----------------------------------------------------------------------------
 
+// The server makes today's Discover list after a sync: pressed while a
+// shared item or link is being shown, the sync waits until it shows, so
+// the list does not come first.
 async function sync() {
   if (state.syncing) return;
   state.syncing = true;
   setStatus('Syncing…');
   render();
   try {
+    await sharesShown();
     await api('POST', '/api/sync');
     await load();
     await refreshReader();
@@ -305,13 +309,32 @@ function discoverShown() {
 
 // Shared items or links (#item=, #add=, from /share) being shown: until one
 // shows, nothing makes today's Discover list, which would come first (a
-// refresh, a view shown, the first load). Then the Discover feed makes it,
-// if it is what shows.
+// refresh, a view shown, the first load, a sync). Then the Discover feed
+// makes it, if it is what shows. The start counts as one: a share may come
+// while the first state loads.
 let sharing = 0;
+const afterSharing = []; // what waits until none is being shown (sharesShown())
 
-// Whether today's list may be made now, if it is not yet.
+// A shared item or link is being shown until the promise `work` settles.
+async function whileSharing(work) {
+  sharing++;
+  try {
+    return await work();
+  } finally {
+    if (--sharing === 0) for (const resolve of afterSharing.splice(0)) resolve();
+  }
+}
+
+// Resolves once no shared item or link is being shown.
+function sharesShown() {
+  return sharing === 0 ? Promise.resolve() : new Promise((resolve) => afterSharing.push(resolve));
+}
+
+// Whether today's list may be made now, if it is not yet: not while a
+// share is being shown, nor when the address names one not taken yet (its
+// hashchange still to come).
 function mayMakeList() {
-  return discoverShown() && sharing === 0;
+  return discoverShown() && sharing === 0 && !location.hash;
 }
 
 // The Discover feed came into view: today's list, made now when it is not
@@ -660,13 +683,8 @@ function leaveLinkField() {
 
 // The address changed to a shared item or link: shown as at the start, and
 // nothing makes today's list until it is (sharing).
-async function fromShare() {
-  sharing++;
-  try {
-    await showShared();
-  } finally {
-    sharing--;
-  }
+function fromShare() {
+  return whileSharing(showShared);
 }
 
 // Opened from /share (the server added what a phone shared): shows the
@@ -1577,26 +1595,32 @@ try {
   // Following
 }
 
+// Once started, the address changing to a shared item or link shows it.
+// Before, the start shows it, also one that comes while the state loads.
+let started = false;
+addEventListener('hashchange', () => {
+  if (started) fromShare().then(showDiscover);
+});
+
 (async () => {
   // A shared item or link (#item=, #add=) shows first: until it does,
-  // nothing makes today's Discover list, not this load nor a refresh that
-  // comes meanwhile (sharing); then the Discover feed does, if it shows.
-  const shared = Boolean(location.hash);
-  if (shared) sharing++;
-  try {
+  // nothing makes today's Discover list, not this load nor a refresh or
+  // sync that comes meanwhile (sharing); then the Discover feed does, if it
+  // shows.
+  const loaded = await whileSharing(async () => {
     try {
       await load();
     } catch (error) {
       main.replaceChildren(h('p', { class: 'pad bad' }, error.message));
-      return;
+      return false;
     }
     setStatus(updated());
     render();
-    if (shared) await showShared();
-  } finally {
-    if (shared) sharing--;
-  }
-  addEventListener('hashchange', () => fromShare().then(showDiscover));
+    while (location.hash) await showShared(); // also one that came meanwhile
+    return true;
+  });
+  if (!loaded) return;
+  started = true;
   showDiscover();
   watch();
 })();

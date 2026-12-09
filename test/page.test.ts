@@ -298,6 +298,56 @@ test('while a shared item is fetched, neither a refresh nor a view shown makes t
   assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared]);
 });
 
+test('a shared item that comes while the first state loads is shown, and nothing makes today’s list before it', async () => {
+  const store = feed.feed.store;
+  const best = discoverItem('Best', 80);
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const day = localDate(clock.now());
+  const release = hold('GET /api/state');
+  const opening = openPage('', 'discover');
+  await until(() => pending === 1); // the first state, held
+  location.hash = `#item=${shared}`; // the page's address (openPage made it global)
+  await new Promise((resolve) => setTimeout(resolve, 50)); // its hashchange comes meanwhile
+  release();
+  const page = await opening;
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => pending === 0);
+  assert.ok(!page.requests.includes('POST /api/discover'), page.requests.join('\n'));
+  assert.equal(store.dayMade(day), false);
+
+  (page.main.querySelector('.reader-bar button') as HTMLElement).click(); // ← Feed: Discover shows
+  await until(() => page.main.querySelectorAll('.items .pick').length === 2);
+  assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared]);
+});
+
+test('Sync pressed while a shared item is fetched waits until the item shows, as the sync makes today’s list', async () => {
+  const store = feed.feed.store;
+  // A Discover source whose sync fails at once (Feed itself has no such feed).
+  store.addSource({ kind: 'feed', platform: null, site: '127.0.0.1', title: 'Pool', url: `http://127.0.0.1:${feed.port}/`, fetch_url: `http://127.0.0.1:${feed.port}/no-feed` }, 'discover');
+  const best = discoverItem('Best', 80);
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const day = localDate(clock.now());
+  const release = hold(`GET /api/items/${shared}`);
+  const page = await openPage(`#item=${shared}`, 'discover');
+  await until(() => page.requests.includes(`GET /api/items/${shared}`));
+  page.window.document.getElementById('sync')!.click();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await until(() => pending === 1); // all but the item held
+  await feed.feed.discover.idle();
+  assert.ok(!page.requests.includes('POST /api/sync'), page.requests.join('\n'));
+  assert.equal(store.dayMade(day), false);
+
+  release();
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => page.requests.includes('POST /api/sync') && pending === 0);
+  await feed.feed.discover.idle();
+  assert.equal(readerTitle(page), 'Shared', 'the reader stays');
+  assert.ok(!page.requests.includes('POST /api/discover'), 'the reader shows, not the Discover feed');
+  assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared], 'made by the sync, after the item showed');
+});
+
 test('a source picked in Following that moved to Discover elsewhere: refreshed, Following shows all sources and what is unread', async () => {
   const store = feed.feed.store;
   const source = (name: string) => store.addSource({ kind: 'feed', platform: null, site: `${name}.example`, title: name, url: `https://${name}.example/`, fetch_url: `https://${name}.example/feed` });
