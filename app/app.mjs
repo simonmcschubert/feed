@@ -1,6 +1,7 @@
 // Feed: the three views (Feed, Reader, Settings). The server syncs by itself
 // (on start, then every hour) and when Sync is pressed; it saves articles
-// cleaned up and summarizes videos. This page shows what it has.
+// cleaned up, summarizes videos, and saves items to the knowledge repo when
+// Save is pressed. This page shows what it has.
 import { atTime, linkAttributes, loadOpenInApps, prepareLinks, saveOpenInApps } from './links.mjs';
 import { clock, parseMarkdown } from './markdown.mjs';
 
@@ -18,6 +19,10 @@ const state = {
   // (the default's id), waiting (videos), running, working (a video's id),
   // error (of the last one), model.
   summaries: { on: false, claude: false, template: null, waiting: 0, running: false, working: null, error: '', model: '' },
+  // Saves to the knowledge repo: running, working (an item's id), error (of
+  // the last one), waiting (items), dir (the clone), remote, model (topics).
+  saves: { running: false, working: null, error: '', waiting: 0, dir: '', remote: null, model: '' },
+  noting: null, // Save pressed: the id of the item whose note is being written
   editing: null, // the template being edited in Settings: {id (null: a new one), name, prompt}
   pickedTemplate: null, // the reader's template for the next summary; null: the default
   openInApps: false, // Settings > Links, for this device
@@ -74,6 +79,7 @@ async function load() {
   state.serverSyncing = data.syncing;
   state.templates = data.templates;
   state.summaries = data.summaries;
+  state.saves = data.saves;
   if (!state.templates.some((t) => t.id === state.pickedTemplate)) state.pickedTemplate = null;
   // Only this page changes the style, so the server's copy is read once.
   if (!state.readerStyle) {
@@ -119,9 +125,10 @@ async function refreshReader() {
   let fresh;
   if (open.kind === 'video') {
     fresh = await api('GET', `/api/items/${item.id}`);
-    if (VIDEO_FIELDS.every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return readChanged;
+    if ([...VIDEO_FIELDS, ...SAVE_FIELDS].every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return readChanged;
   } else {
-    if (open.state === 'ready' || item.state === open.state) return readChanged;
+    const saveChanged = SAVE_FIELDS.some((key) => (item[key] ?? null) !== (open[key] ?? null));
+    if (!saveChanged && (open.state === 'ready' || item.state === open.state)) return readChanged;
     fresh = item.state === 'ready' ? await api('GET', `/api/items/${item.id}`) : item;
   }
   // Unless another item was opened in the meantime.
@@ -131,16 +138,17 @@ async function refreshReader() {
 }
 
 const VIDEO_FIELDS = ['transcript', 'transcript_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
+const SAVE_FIELDS = ['reaction', 'save_state', 'save_error', 'save_attempts', 'save_topic', 'save_path'];
 
-// While the server syncs or Claude Code summarizes videos, the status line
-// says so, the feed shows which wait, and the reader shows a summary once
-// it is made.
+// While the server syncs, Claude Code summarizes videos or items are saved
+// to knowledge, the status line says so, the feed shows which wait, and the
+// reader shows a summary once it is made.
 let watching = false;
 async function watch() {
   if (watching) return;
   watching = true;
   try {
-    while (state.summaries.running || state.serverSyncing) {
+    while (state.summaries.running || state.serverSyncing || state.saves.running) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
       if (state.syncing || state.adding) continue; // they load and render themselves
       await refresh();
@@ -152,19 +160,20 @@ async function watch() {
   }
 }
 
-// Loads what is new on the server and shows it, unless Settings is open,
-// which would lose what is typed in it.
+// Loads what is new on the server and shows it, unless Settings is open or
+// a note is being written, which would lose what is typed.
 async function refresh() {
   const before = signature();
   await load();
   const changed = (await refreshReader()) || signature() !== before;
   setStatus(updated());
-  if (changed && state.view !== 'settings') render();
+  if (changed && state.view !== 'settings' && state.noting === null) render();
   else $('sync').disabled = state.syncing || state.serverSyncing;
 }
 
 function signature() {
-  return `${state.summaries.working}:${state.serverSyncing}:${state.items.map((i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}`).join()}`;
+  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:` +
+    state.items.map((i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}.${i.reaction}.${i.save_state}`).join();
 }
 
 // The server syncs every hour; a window left open shows what it found.
@@ -286,6 +295,65 @@ async function setRead(item, read) {
   render();
 }
 
+// 👍 or 👎; pressed again, neither.
+async function react(item, reaction) {
+  const next = item.reaction === reaction ? null : reaction;
+  try {
+    await api('POST', `/api/items/${item.id}/reaction`, { reaction: next });
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  for (const i of [item, state.items.find((x) => x.id === item.id), state.reader?.id === item.id && state.reader]) {
+    if (i) i.reaction = next;
+  }
+  render();
+}
+
+function canSave(item) {
+  return Boolean(item) && (!item.save_state || item.save_state === 'failed');
+}
+
+// Save opens a field for a note on why it matters; Enter saves, Esc cancels.
+function askNote(item) {
+  if (item?.save_state === 'saved') return void toast(`Saved in knowledge: ${item.save_path || item.save_topic}`, 4000);
+  if (!canSave(item)) return;
+  if (!state.summaries.claude) return void toast(NO_CLAUDE_SAVE, 6000);
+  state.noting = item.id;
+  render();
+  main.querySelector('.note-form input')?.focus();
+}
+
+function cancelNote() {
+  state.noting = null;
+  render();
+}
+
+// Saves the item to knowledge once it has its summary, and gives it 👍.
+async function saveItem(item, note) {
+  state.noting = null;
+  try {
+    await api('POST', `/api/items/${item.id}/save`, { note: note || null });
+    await load();
+    await refreshReader();
+    toast('Saving to knowledge…');
+  } catch (error) {
+    toast(error.message, 6000);
+  }
+  render();
+  watch();
+}
+
+async function setAutoSave(source, on) {
+  try {
+    await api('POST', `/api/sources/${source.id}/auto-save`, { on });
+    await load();
+  } catch (error) {
+    toast(error.message);
+  }
+  render();
+}
+
 async function markAllRead() {
   const ids = visible().filter((i) => !i.read_at).map((i) => i.id);
   if (!ids.length || !confirm(`Mark ${ids.length} ${ids.length === 1 ? 'item' : 'items'} as read?`)) return;
@@ -364,6 +432,7 @@ function setReaderStyle(style) {
 }
 
 function show(view) {
+  state.noting = null;
   if (view === 'feed' && state.view === 'reader') {
     state.view = 'feed';
     render();
@@ -416,7 +485,9 @@ function updated() {
   const { claude, running, waiting, error } = state.summaries;
   const more = claude && running && waiting ? `summarizing ${waiting} ${waiting === 1 ? 'video' : 'videos'}`
     : claude && error && waiting ? 'a summary failed' : '';
-  return [line, more].filter(Boolean).join(' · ');
+  const saves = state.saves;
+  const saving = saves.working !== null ? 'saving to knowledge' : saves.error && saves.waiting ? 'a save failed' : '';
+  return [line, more, saving].filter(Boolean).join(' · ');
 }
 
 function setStatus(text) {
@@ -453,9 +524,12 @@ function renderFeed() {
     body = h('div', { class: 'empty' }, h('p', {}, state.show === 'unread' ? 'Nothing unread.' : 'No items yet.'),
       h('p', { class: 'muted' }, state.syncing || state.serverSyncing ? 'Syncing…' : 'Press r to sync.'));
   } else {
-    body = h('ul', { class: 'items' }, items.map((item, index) => feedRow(item, index)));
+    body = h('ul', { class: 'items' }, items.flatMap((item, index) => [
+      feedRow(item, index),
+      state.noting === item.id ? h('li', { class: 'note-row' }, noteForm(item)) : null,
+    ]));
   }
-  main.replaceChildren(toolbar, body, h('p', { class: 'hint' }, 'j/k move · enter open · m read · u unread/all · r sync'));
+  main.replaceChildren(toolbar, body, h('p', { class: 'hint' }, 'j/k move · enter open · m read · +/- like/dislike · b save · u unread/all · r sync'));
   main.querySelector('.items .selected')?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -476,7 +550,84 @@ function feedRow(item, index) {
     h('span', { class: 'title' }, item.title),
     flag,
     h('span', { class: 'meta' }, `${source ? source.title : ''} · ${when(item.published || item.added_at)}`),
+    reactionButtons(item),
   );
+}
+
+// 👍, 👎 and Save, or where the item was saved.
+function reactionButtons(item) {
+  const press = (fn) => (event) => {
+    event.stopPropagation(); // not a click on the row
+    fn();
+  };
+  const reactButton = (reaction, emoji, label, key) => h('button', {
+    type: 'button',
+    class: item.reaction === reaction ? 'react on' : 'react',
+    title: `${label} (${key})`,
+    'aria-label': label,
+    'aria-pressed': item.reaction === reaction ? 'true' : 'false',
+    onclick: press(() => react(item, reaction)),
+  }, emoji);
+  return h('span', { class: 'reactions' },
+    reactButton('like', '👍', 'More like this', '+'),
+    reactButton('dislike', '👎', 'Less like this', '-'),
+    saveState(item, press));
+}
+
+function saveState(item, press) {
+  switch (item.save_state) {
+    case 'saved':
+      return h('span', { class: 'saved', title: item.save_path ? `In knowledge: ${item.save_path}` : 'In knowledge' }, `Saved · ${item.save_topic || ''}`);
+    case 'waiting':
+    case 'saving':
+      return h('span', { class: 'saving', title: savingText(item) }, 'Saving…');
+    case 'failed':
+      return h('button', { type: 'button', class: 'save bad', title: failedText(item), onclick: press(() => askNote(item)) }, 'Save failed');
+    default:
+      return h('button', { type: 'button', class: 'save', title: 'Save to knowledge (b)', onclick: press(() => askNote(item)) }, 'Save');
+  }
+}
+
+function savingText(item) {
+  if (item.save_state === 'saving' || state.saves.working === item.id) return 'Saving to knowledge: Claude picks the topic and tags, then Feed commits and pushes the file.';
+  if (!state.summaries.claude) return NO_CLAUDE_SAVE;
+  if (item.kind === 'video' && item.summary_state === 'waiting') return 'Saving to knowledge once Claude has summarized the video.';
+  if (item.kind === 'video' && !item.summary_state) return 'Saving to knowledge once the video has its transcript and summary.';
+  if (item.kind === 'article' && item.state !== 'ready') return 'Saving to knowledge once the article is saved here.';
+  return 'Saving to knowledge after the items before it.';
+}
+
+function failedText(item) {
+  const next = item.save_attempts >= MAX_SAVE_ATTEMPTS ? 'Press Save to try again.' : 'Feed tries again after the next sync; press Save to try now.';
+  return `Saving to knowledge failed: ${item.save_error || 'unknown error'}. ${next}`;
+}
+
+const MAX_SAVE_ATTEMPTS = 3; // as the server's MAX_ATTEMPTS
+const NO_CLAUDE_SAVE = 'Saving needs Claude Code on the server, which Feed did not find. Install it there and log in by running claude once.';
+
+// The note written when saving: why it matters. Empty is fine.
+function noteForm(item) {
+  const input = h('input', {
+    type: 'text', name: 'note', placeholder: 'Why it matters (optional)', 'aria-label': 'Note', maxlength: '500', autocomplete: 'off',
+    onkeydown: (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelNote();
+      }
+    },
+  });
+  return h('form', {
+    class: 'note-form',
+    onclick: (event) => event.stopPropagation(),
+    onsubmit: (event) => {
+      event.preventDefault();
+      saveItem(item, input.value.trim());
+    },
+  },
+    input,
+    h('button', { type: 'submit' }, 'Save'),
+    h('button', { type: 'button', onclick: cancelNote }, 'Cancel'),
+    h('span', { class: 'muted small' }, 'Enter saves · Esc cancels'));
 }
 
 function renderReader() {
@@ -485,11 +636,15 @@ function renderReader() {
   const bar = h('div', { class: 'toolbar reader-bar' },
     h('button', { onclick: () => show('feed'), title: 'Esc' }, '← Feed'),
     h('span', { class: 'grow' }),
+    reactionButtons(item),
     h('button', { onclick: () => setRead(item, !item.read_at), title: 'm' }, item.read_at ? 'Mark unread' : 'Mark read'),
     link(item.url, { class: 'button', title: 'o' }, item.kind === 'video' ? 'Watch on YouTube' : 'Open original'),
   );
+  const note = state.noting === item.id ? h('div', { class: 'reader-note' }, noteForm(item)) : null;
   if (item.kind === 'video') {
-    main.replaceChildren(bar, videoReader(item, source));
+    const article = videoReader(item, source);
+    article.querySelector('.meta')?.after(...[saveLine(item)].filter(Boolean));
+    main.replaceChildren(...[bar, note, article].filter(Boolean));
     return;
   }
   const words = item.content ? item.content.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length : 0;
@@ -497,7 +652,13 @@ function renderReader() {
   const article = h('article', { class: 'reader' },
     h('h1', {}, item.title),
     h('p', { class: 'meta' }, meta),
-    removedLine(item.removed));
+    removedLine(item.removed),
+    saveLine(item));
+  if (item.summary) {
+    article.append(h('section', { class: 'summary' },
+      h('div', { class: 'section-head' }, h('h2', {}, 'Summary'), item.summary_template ? h('span', { class: 'about' }, item.summary_template) : null),
+      h('div', { class: 'content' }, markdownNodes(parseMarkdown(item.summary), item))));
+  }
   if (item.state === 'ready') {
     const content = h('div', { class: 'content' });
     content.innerHTML = item.content; // cleaned by clean.mjs on the server; images are local copies
@@ -508,7 +669,18 @@ function renderReader() {
   } else {
     article.append(h('p', { class: 'notice' }, 'This article is saved during the next sync (r).'));
   }
-  main.replaceChildren(bar, article);
+  main.replaceChildren(...[bar, note, article].filter(Boolean));
+}
+
+// Where the item was saved in knowledge, or why not yet.
+function saveLine(item) {
+  if (item.save_state === 'saved') {
+    return h('p', { class: 'save-line' }, `Saved to knowledge: ${item.save_path || item.save_topic}`,
+      item.save_note ? h('span', { class: 'muted' }, ` · “${item.save_note}”`) : null);
+  }
+  if (item.save_state === 'failed') return h('p', { class: 'save-line bad' }, failedText(item));
+  if (item.save_state) return h('p', { class: 'save-line muted' }, savingText(item));
+  return null;
 }
 
 // A video: its summary, then its transcript.
@@ -591,7 +763,8 @@ function inlineNodes(parts, item) {
     : part.type === 'strong' ? h('strong', {}, inlineNodes(part.children, item))
     : part.type === 'em' ? h('em', {}, inlineNodes(part.children, item))
     : part.type === 'code' ? h('code', {}, part.text)
-    : timeLink(item, part.seconds, part.text));
+    : item.kind === 'video' ? timeLink(item, part.seconds, part.text)
+    : part.text);
 }
 
 // A moment in the video, which plays it from there.
@@ -630,6 +803,9 @@ function renderSettings() {
           h('div', { class: s.error ? 'meta bad' : 'meta' },
             [s.kind === 'youtube' ? 'YouTube' : s.site, KIND_NAMES[s.kind],
               s.error ? `failed: ${s.error}` : s.synced_at ? `synced ${when(s.synced_at, true)}` : 'not synced yet'].join(' · '))),
+        h('label', { class: 'toggle auto-save', title: 'Save each new item of this source to knowledge' },
+          h('input', { type: 'checkbox', checked: s.auto_save, onchange: (e) => setAutoSave(s, e.target.checked) }),
+          h('span', {}, 'Auto-save')),
         h('button', { onclick: () => removeSource(s) }, 'Remove'))))
     : h('p', { class: 'muted' }, 'No sources yet.');
 
@@ -638,9 +814,11 @@ function renderSettings() {
     h('h2', {}, 'Sources'),
     sources,
     form,
-    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary.`),
+    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
     h('h2', {}, 'Summaries'),
     summarySettings(),
+    h('h2', {}, 'Knowledge'),
+    knowledgeSettings(),
     h('h2', { id: 'reader-style' }, 'Reader'),
     h('div', { class: 'choices reader-styles', role: 'radiogroup', 'aria-labelledby': 'reader-style' },
       READER_STYLES.map(([value, name, about]) => h('label', {},
@@ -687,6 +865,18 @@ function summarySettings() {
   );
 }
 
+// Settings > Knowledge: where Save puts items, and what Claude does for it.
+function knowledgeSettings() {
+  const { dir, remote, model, error } = state.saves;
+  return h('div', {},
+    h('p', {}, 'Save keeps an item in the knowledge repo', remote ? [' ', h('code', {}, remote)] : null, ', cloned on the server in ', h('code', {}, dir || '…'),
+      ': one Markdown file with the summary, the text or transcript, and the note. It counts as 👍.'),
+    h('p', { class: 'muted small' }, `To save it, Claude (${state.summaries.model || 'Opus'}) summarizes an article with the default template, or Feed waits for a video's summary, and Claude (${model || 'Haiku'}) picks the topic folder and tags from the title, source and summary. Saved items can't be taken out here yet.`),
+    !remote ? h('p', { class: 'small' }, 'No repo to clone is set (FEED_KNOWLEDGE_REMOTE); saves go to the clone named above, if it is one.') : null,
+    error ? h('p', { class: 'small bad' }, `The last save failed: ${error}`) : null,
+  );
+}
+
 function editTemplate(template) {
   state.editing = template;
   render();
@@ -721,6 +911,8 @@ const KEYS = [
   ['j / k', 'Next / previous item (also ↓ / ↑)'],
   ['Enter / o', 'Open the item: an article, or a video with its summary'],
   ['m', 'Mark read or unread'],
+  ['+ / -', 'More / less like this (👍 / 👎); again: neither'],
+  ['b', 'Save to knowledge, with a note (Enter saves, Esc cancels)'],
   ['u', 'Unread or all items'],
   ['r', 'Sync'],
   ['Esc', 'Back to the feed'],
@@ -774,6 +966,9 @@ addEventListener('keydown', (event) => {
     else if (key === 'End') moveSelection(Infinity, items.length);
     else if ((key === 'Enter' || key === 'o') && item) openItem(item);
     else if (key === 'm' && item) setRead(item, !item.read_at);
+    else if (key === '+' && item) react(item, 'like');
+    else if (key === '-' && item) react(item, 'dislike');
+    else if (key === 'b' && item) askNote(item);
     else if (key === 'u') { state.show = state.show === 'unread' ? 'all' : 'unread'; render(); }
     else return;
     event.preventDefault();
@@ -781,6 +976,9 @@ addEventListener('keydown', (event) => {
     const item = state.reader;
     if (key === 'Escape') show('feed');
     else if (key === 'm') setRead(item, !item.read_at);
+    else if (key === '+') react(item, 'like');
+    else if (key === '-') react(item, 'dislike');
+    else if (key === 'b') askNote(item);
     else if (key === 'o') openUrl(item.url);
     else if (key === 's' && item.kind === 'video') summarize(item);
     else if (key === 'j') scrollBy({ top: 120 });

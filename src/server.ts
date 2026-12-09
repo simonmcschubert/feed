@@ -28,6 +28,7 @@ try {
 const claudeDir = process.env.CLAUDE_CONFIG_DIR || '~/.claude';
 log(`Feed on http://127.0.0.1:${feed.port}/ for ${feed.publicOrigin}${config.dev ? ' (dev: localhost allowed, no Tailscale login needed)' : `, owner ${config.owner}`}`);
 log(`data: ${feed.store.dir}; ${config.syncMinutes ? `sync every ${config.syncMinutes} min` : 'sync on start and when asked only'}; Claude Code account: ${claudeDir}`);
+log(`knowledge: ${config.knowledgeDir}${config.knowledgeRemote ? ` (from ${config.knowledgeRemote})` : ' (not cloned by itself)'}`);
 
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {

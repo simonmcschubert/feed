@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 
 export const DEFAULT_PORT = 47230;
 export const DEFAULT_SYNC_MINUTES = 60;
+export const DEFAULT_KNOWLEDGE_REMOTE = 'git@github.com:simonmcschubert/knowledge.git';
 
 export interface Config {
   port: number;
@@ -14,6 +15,8 @@ export interface Config {
   publicOrigin: string | null; // as the browser sees Feed, e.g. https://minis-1.example.ts.net:8443; null: http://localhost:<port> (--dev)
   owner: string | null; // the Tailscale login allowed in, e.g. someone@github
   syncMinutes: number; // 0: sync only on start and when asked
+  knowledgeDir: string; // the clone of the knowledge repo that Save writes to
+  knowledgeRemote: string | null; // cloned when the clone is missing; null: never (--dev without one)
 }
 
 export class ConfigError extends Error {}
@@ -25,6 +28,10 @@ const USAGE = `Usage: node src/server.ts [options]
   --public-origin URL  Feed's address in the browser (FEED_PUBLIC_ORIGIN)
   --owner LOGIN        the Tailscale login allowed in (FEED_OWNER)
   --sync-every MIN     minutes between syncs, 0 for none (FEED_SYNC_MINUTES, default ${DEFAULT_SYNC_MINUTES})
+  --knowledge-dir DIR  the clone Save writes to (FEED_KNOWLEDGE_DIR, default DATA/knowledge)
+  --knowledge-remote URL
+                       cloned into it when missing (FEED_KNOWLEDGE_REMOTE, default
+                       ${DEFAULT_KNOWLEDGE_REMOTE}; with --dev none)
   --dev                development: localhost allowed, no Tailscale login needed (FEED_DEV=1)`;
 
 function stateDir(env: NodeJS.ProcessEnv): string {
@@ -60,6 +67,8 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
         'public-origin': { type: 'string' },
         owner: { type: 'string' },
         'sync-every': { type: 'string' },
+        'knowledge-dir': { type: 'string' },
+        'knowledge-remote': { type: 'string' },
         dev: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -76,6 +85,9 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
   const dataDir = path.resolve(parsed.data ?? env.FEED_DATA ?? stateDir(env));
   const origin = parsed['public-origin'] ?? env.FEED_PUBLIC_ORIGIN ?? '';
   const owner = (parsed.owner ?? env.FEED_OWNER ?? '').trim() || null;
+  const knowledgeDir = path.resolve(parsed['knowledge-dir'] || env.FEED_KNOWLEDGE_DIR || path.join(dataDir, 'knowledge'));
+  // A dev server clones nothing by itself, so it never pushes to the real repo by accident.
+  const knowledgeRemote = (parsed['knowledge-remote'] ?? env.FEED_KNOWLEDGE_REMOTE ?? (dev ? '' : DEFAULT_KNOWLEDGE_REMOTE)).trim() || null;
   if (!dev && !origin) throw new ConfigError(`Set --public-origin (or FEED_PUBLIC_ORIGIN), or run with --dev.\n\n${USAGE}`);
   if (!dev && !owner) throw new ConfigError(`Set --owner (or FEED_OWNER) to the Tailscale login allowed in, or run with --dev.\n\n${USAGE}`);
   return {
@@ -85,6 +97,8 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
     publicOrigin: origin ? originOf(origin) : null,
     owner,
     syncMinutes,
+    knowledgeDir,
+    knowledgeRemote,
   };
 }
 
