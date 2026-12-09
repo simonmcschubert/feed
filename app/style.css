@@ -1,0 +1,986 @@
+/* Colors: a light palette after Tokyo Night Day, and Tokyo Night (Omarchy's
+   default theme) when the device prefers dark. */
+:root {
+  --bg: #e1e2e7;
+  --surface: #eceef3;
+  --sunken: #d0d5e3;
+  --fg: #343b58;
+  --fg-strong: #1f2335;
+  --fg-muted: #6172b0;
+  --border: #a8aecb;
+  --selection: #c4c8da;
+  --accent: #2e7de9;
+  --red: #c4314b;
+  --green: #587539;
+  --yellow: #8c6c3e;
+  --text-weight: 400;
+  color-scheme: light;
+  --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1b26;
+    --surface: #24283b;
+    --sunken: #13141c;
+    --fg: #a9b1d6;
+    --fg-strong: #c0caf5;
+    --fg-muted: #565f89;
+    --border: #414868;
+    --selection: #292e42;
+    --accent: #7aa2f7;
+    --red: #f7768e;
+    --green: #9ece6a;
+    --yellow: #e0af68;
+    /* Light text on a dark background looks heavier: the reader's variable
+       fonts set it a little lighter here. */
+    --text-weight: 370;
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 var(--mono);
+}
+
+a {
+  color: var(--accent);
+}
+
+h1,
+h2 {
+  color: var(--fg-strong);
+  font-weight: 600;
+  margin: 0;
+}
+
+button,
+.button,
+select,
+input {
+  font: inherit;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+
+button {
+  cursor: pointer;
+}
+
+.button {
+  display: inline-block;
+  text-decoration: none;
+}
+
+button:hover:not(:disabled),
+.button:hover {
+  color: var(--fg-strong);
+  border-color: var(--fg-muted);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+code,
+kbd {
+  font-family: var(--mono);
+  background: var(--sunken);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.muted {
+  color: var(--fg-muted);
+}
+
+.bad {
+  color: var(--red);
+}
+
+.small {
+  font-size: 13px;
+}
+
+.pad {
+  padding: 16px 20px;
+}
+
+.grow {
+  flex: 1;
+}
+
+/* Top bar */
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 20px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+#nav {
+  display: flex;
+  gap: 4px;
+}
+
+.tab {
+  border-color: transparent;
+  background: none;
+}
+
+.tab.active {
+  color: var(--fg-strong);
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.count {
+  margin-left: 6px;
+  color: var(--accent);
+}
+
+#status {
+  flex: 1;
+  text-align: right;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.banner {
+  padding: 8px 20px;
+  background: var(--surface);
+  color: var(--red);
+  border-bottom: 1px solid var(--border);
+}
+
+.toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 8px 14px;
+  background: var(--surface);
+  color: var(--fg-strong);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+main {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0 20px 40px;
+}
+
+/* Feed */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 0;
+}
+
+.switch {
+  display: flex;
+}
+
+.switch button {
+  border-radius: 0;
+}
+
+.switch button:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.switch button:last-child {
+  border-radius: 0 6px 6px 0;
+  border-left: none;
+}
+
+.switch .on {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.item {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.item:hover {
+  background: var(--surface);
+}
+
+.item.selected {
+  background: var(--selection);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.item .kind {
+  width: 1.2em;
+  flex: none;
+  color: var(--fg-muted);
+  text-align: center;
+}
+
+.item .kind.video {
+  color: var(--red);
+}
+
+.item .title {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item.read .title,
+.item.read .kind {
+  color: var(--fg-muted);
+}
+
+.item .meta {
+  flex: none;
+  max-width: 40%;
+  color: var(--fg-muted);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flag {
+  flex: none;
+  font-size: 12px;
+  color: var(--yellow);
+}
+
+.flag.bad {
+  color: var(--red);
+}
+
+.empty {
+  padding: 40px 12px;
+}
+
+.hint {
+  margin-top: 24px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Reader */
+
+/* Settings > Reader picks one of four styles, and app.mjs puts it on <html>
+   as data-reader. Editorial, the default, is set on :root; the others change
+   its variables and a few rules at the end. The fonts are variable, so on
+   a dark background text is set at --text-weight 370 (set with the colors at
+   the top), where light text would otherwise look bold. */
+
+@font-face {
+  font-family: "Source Serif 4";
+  src: url("/fonts/source-serif-4.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Source Serif 4";
+  src: url("/fonts/source-serif-4-italic.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: italic;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Literata";
+  src: url("/fonts/literata.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Literata";
+  src: url("/fonts/literata-italic.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: italic;
+  font-display: block;
+}
+
+:root {
+  --serif: "Source Serif 4", "Noto Serif", Georgia, serif;
+  --sans: "Inter", "Noto Sans", system-ui, sans-serif;
+  --book: "Literata", "Noto Serif", Georgia, serif;
+  --system-sans: "Noto Sans", system-ui, sans-serif;
+  --fg-soft: color-mix(in oklab, var(--fg) 55%, var(--fg-muted));
+
+  /* Editorial: Source Serif text, Inter for the title, headings and labels. */
+  --reader-text: var(--serif);
+  --reader-size: 20px;
+  --reader-leading: 1.6;
+  --reader-weight: var(--text-weight);
+  --reader-tracking: -0.003em;
+  --reader-gap: 1.3em;
+  --reader-title: 700 38px/1.18 var(--sans);
+  --reader-title-tracking: -0.022em;
+  --reader-h2: 700 25px/1.28 var(--sans);
+  --reader-h3: 650 20px/1.35 var(--sans);
+  --reader-head-tracking: -0.016em;
+  --reader-label: 600 13px/1.4 var(--sans);
+  --reader-label-tracking: 0.08em;
+  --reader-meta: 14px/1.5 var(--sans);
+  --reader-link: inherit;
+}
+
+/* Modern: Inter throughout. */
+:root[data-reader="modern"] {
+  --reader-text: var(--sans);
+  --reader-size: 17px;
+  --reader-leading: 1.7;
+  --reader-tracking: -0.011em;
+  --reader-gap: 1.25em;
+  --reader-title: 700 36px/1.15 var(--sans);
+  --reader-title-tracking: -0.025em;
+  --reader-h2: 650 22px/1.3 var(--sans);
+  --reader-h3: 600 18px/1.35 var(--sans);
+  --reader-head-tracking: -0.015em;
+  --reader-label: 600 12px/1.4 var(--sans);
+  --reader-label-tracking: 0.09em;
+  --reader-link: var(--accent);
+}
+
+/* Book: Literata throughout. */
+:root[data-reader="book"] {
+  --reader-text: var(--book);
+  --reader-size: 19px;
+  --reader-leading: 1.65;
+  --reader-tracking: 0;
+  --reader-gap: 1.25em;
+  --reader-title: 600 40px/1.15 var(--book);
+  --reader-title-tracking: -0.01em;
+  --reader-h2: 600 25px/1.3 var(--book);
+  --reader-h3: italic 600 21px/1.35 var(--book);
+  --reader-head-tracking: -0.005em;
+  --reader-label: 600 16px/1.4 var(--book);
+  --reader-label-tracking: 0.1em;
+  --reader-meta: italic 16px/1.5 var(--book);
+}
+
+/* System: Noto Sans where installed, else the system font; no bundled font. */
+:root[data-reader="system"] {
+  --reader-text: var(--system-sans);
+  --reader-size: 17px;
+  --reader-leading: 1.7;
+  --reader-weight: 400;
+  --reader-tracking: 0;
+  --reader-gap: 1.15em;
+  --reader-title: 600 32px/1.22 var(--system-sans);
+  --reader-title-tracking: -0.015em;
+  --reader-h2: 600 21px/1.3 var(--system-sans);
+  --reader-h3: 600 18px/1.3 var(--system-sans);
+  --reader-head-tracking: -0.01em;
+  --reader-label: 600 12.5px/1.4 var(--system-sans);
+  --reader-label-tracking: 0.07em;
+  --reader-meta: 13px/1.5 var(--system-sans);
+  --reader-link: var(--accent);
+}
+
+.reader-bar,
+.reader {
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.reader {
+  padding: 24px 0 80px;
+  color: var(--fg);
+}
+
+.reader h1 {
+  font: var(--reader-title);
+  letter-spacing: var(--reader-title-tracking);
+  text-wrap: balance;
+}
+
+.reader .meta {
+  margin: 14px 0 0;
+  font: var(--reader-meta);
+  color: var(--fg-soft);
+}
+
+.reader .removed {
+  margin: 2px 0 0;
+  font: var(--reader-meta);
+  font-size: 13px;
+  font-style: normal;
+  color: var(--fg-muted);
+}
+
+.reader .content,
+.reader .notice {
+  margin: 40px 0 0;
+}
+
+.content {
+  font-family: var(--reader-text);
+  font-size: var(--reader-size);
+  line-height: var(--reader-leading);
+  font-weight: var(--reader-weight);
+  letter-spacing: var(--reader-tracking);
+  overflow-wrap: break-word;
+}
+
+.content :is(p, ul, ol, dl, blockquote, pre, figure, table) {
+  margin: 0 0 var(--reader-gap);
+}
+
+.content :is(h1, h2, h3) {
+  margin: 1.9em 0 0.45em;
+  color: var(--fg-strong);
+  letter-spacing: var(--reader-head-tracking);
+  text-wrap: balance;
+}
+
+.content :is(h1, h2) {
+  font: var(--reader-h2);
+}
+
+.content h3 {
+  margin: 1.7em 0 0.4em;
+  font: var(--reader-h3);
+}
+
+/* Newsletters use h4 to h6 as section labels ("TODAY IN AI"). */
+.content :is(h4, h5, h6) {
+  margin: 3em 0 0.9em;
+  font: var(--reader-label);
+  letter-spacing: var(--reader-label-tracking);
+  color: var(--fg-soft);
+}
+
+.content :is(h4, h5, h6) + :is(h1, h2, h3) {
+  margin-top: 0;
+}
+
+.content :is(strong, b) {
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.content :is(ul, ol) {
+  padding-left: 1.4em;
+}
+
+.content li {
+  margin: 0.45em 0;
+  padding-left: 0.2em;
+}
+
+.content li > :is(ul, ol) {
+  margin: 0.45em 0 0;
+}
+
+.content li::marker {
+  color: var(--fg-muted);
+}
+
+.content a {
+  color: var(--reader-link);
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--fg-muted);
+  text-underline-offset: 0.2em;
+}
+
+.content a:hover {
+  color: var(--accent);
+  text-decoration-color: currentColor;
+}
+
+.content blockquote {
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 1.1em;
+  border-left: 2px solid var(--fg-muted);
+  font-style: italic;
+}
+
+.content blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.content img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 2em auto;
+  border-radius: 4px;
+}
+
+.content figure {
+  margin: 2em 0;
+}
+
+.content figure img {
+  margin: 0 auto;
+}
+
+.content figcaption {
+  margin-top: 0.8em;
+  font: var(--reader-meta);
+  color: var(--fg-soft);
+  text-align: center;
+}
+
+/* Code keeps the terminal font at its own weight and spacing. */
+.content :is(code, pre) {
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.content code {
+  font-size: 0.8em;
+  padding: 0.15em 0.35em;
+}
+
+.content pre {
+  margin: 1.6em 0;
+  padding: 16px 18px;
+  background: var(--sunken);
+  border-radius: 6px;
+  overflow-x: auto;
+  font: 14px/1.6 var(--mono);
+  white-space: pre-wrap;
+}
+
+.content pre code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.content table {
+  border-collapse: collapse;
+  font-size: 0.8em;
+}
+
+.content th,
+.content td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+}
+
+.content th {
+  font-weight: 600;
+}
+
+/* A section break: three spaced dots. */
+.content hr {
+  margin: 2.4em 0;
+  border: 0;
+  text-align: center;
+}
+
+.content hr::before {
+  content: "\00B7\00B7\00B7";
+  padding-left: 0.8em;
+  letter-spacing: 0.8em;
+  font: 22px/1 var(--serif);
+  color: var(--fg-muted);
+}
+
+/* Modern and System: upright quotes with a colored rule, a line for breaks. */
+:root:is([data-reader="modern"], [data-reader="system"]) .content blockquote {
+  border-left-color: var(--accent);
+  font-style: normal;
+}
+
+:root[data-reader="system"] .content blockquote {
+  border-left-color: var(--border);
+}
+
+:root:is([data-reader="modern"], [data-reader="system"]) .content hr {
+  margin: 2.2em 0;
+  border-top: 1px solid var(--border);
+}
+
+:root:is([data-reader="modern"], [data-reader="system"]) .content hr::before {
+  content: none;
+}
+
+/* Book: small-caps labels, an indented quote, a short rule for breaks. */
+:root[data-reader="book"] .content :is(h4, h5, h6) {
+  font-variant-caps: all-small-caps;
+}
+
+:root[data-reader="book"] .content blockquote {
+  margin: 1.6em;
+  padding-left: 0;
+  border-left: 0;
+}
+
+:root[data-reader="book"] .content hr {
+  width: 64px;
+  height: 1px;
+  margin: 2.6em auto;
+  background: var(--fg-muted);
+}
+
+:root[data-reader="book"] .content hr::before {
+  content: none;
+}
+
+.notice {
+  padding: 12px 14px;
+  background: var(--surface);
+  border-radius: 6px;
+  font: 14px/1.5 var(--mono);
+}
+
+/* A video in the reader: its summary, then its transcript. */
+
+.reader .summary,
+.reader .transcript {
+  margin: 40px 0 0;
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 18px;
+}
+
+.section-head h2 {
+  font: var(--reader-label);
+  letter-spacing: var(--reader-label-tracking);
+  text-transform: uppercase;
+  color: var(--fg-soft);
+}
+
+.section-head .about {
+  font: var(--reader-meta);
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
+.reader section .content,
+.reader section .notice {
+  margin: 0 0 18px;
+}
+
+.reader section .content > :last-child {
+  margin-bottom: 0;
+}
+
+.transcript .content {
+  font-size: calc(var(--reader-size) * 0.9);
+  color: var(--fg-soft);
+}
+
+/* A moment in the video: opens it there. */
+.content a.time {
+  color: var(--accent);
+  font: 0.75em/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.content a.time:hover {
+  text-decoration: underline;
+}
+
+.transcript a.time {
+  color: var(--fg-muted);
+}
+
+/* Settings */
+
+.settings {
+  max-width: 720px;
+  padding-top: 8px;
+}
+
+.settings h2 {
+  font-size: 14px;
+  margin: 24px 0 10px;
+}
+
+.sources {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.sources li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--selection);
+}
+
+.sources .name {
+  color: var(--fg-strong);
+}
+
+.sources .meta {
+  font-size: 13px;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.sources .meta.bad {
+  color: var(--red);
+}
+
+.add {
+  display: flex;
+  gap: 8px;
+}
+
+.add input {
+  flex: 1;
+  background: var(--sunken);
+}
+
+.keys td {
+  padding: 3px 16px 3px 0;
+}
+
+/* Settings > Summaries */
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-strong);
+  cursor: pointer;
+}
+
+.toggle:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.toggle input,
+.templates input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.templates label {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.templates .name {
+  flex: none;
+}
+
+.templates .meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.template-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.template-editor input,
+.template-editor textarea {
+  background: var(--sunken);
+}
+
+textarea {
+  font: inherit;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+
+.template-editor .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Settings > Reader: a list of radios, each with a name and what it does. */
+.choices {
+  margin: 0 0 12px;
+}
+
+.choices label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--selection);
+  cursor: pointer;
+}
+
+.choices label:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.choices input {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  accent-color: var(--accent);
+}
+
+.choices .name {
+  min-width: 150px;
+  color: var(--fg-strong);
+}
+
+.choices .meta {
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
+/* Reader: each style's name in its own typeface. */
+.reader-styles .name {
+  font-size: 17px;
+}
+
+.reader-styles .name.editorial {
+  font-family: var(--serif);
+}
+
+.reader-styles .name.modern {
+  font-family: var(--sans);
+}
+
+.reader-styles .name.book {
+  font-family: var(--book);
+}
+
+.reader-styles .name.system {
+  font-family: var(--system-sans);
+}
+
+/* Narrow screens (a phone): the meta line goes under the title, and the
+   reader's text gets a little smaller. */
+@media (max-width: 640px) {
+  .top {
+    gap: 8px;
+    padding: 8px 16px;
+  }
+
+  main {
+    padding: 0 16px 32px;
+  }
+
+  .toolbar {
+    flex-wrap: wrap;
+  }
+
+  .item {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    padding: 9px 8px;
+  }
+
+  .item .title {
+    flex-basis: calc(100% - 2.5em);
+    white-space: normal;
+  }
+
+  .item .meta {
+    max-width: none;
+    padding-left: calc(1.2em + 10px);
+  }
+
+  .reader {
+    padding-top: 12px;
+  }
+
+  :root {
+    --reader-size: 18px;
+    --reader-title: 700 30px/1.2 var(--sans);
+  }
+
+  .hint {
+    display: none;
+  }
+}

@@ -1,0 +1,582 @@
+// The SQLite file and the images of saved articles. Node runs one thing at
+// a time, so the synchronous DatabaseSync needs no lock; a sync and a source
+// being removed are kept apart by the sync lock (sync.ts).
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import { FetchError } from './fetch.ts';
+import { cleanText, type Entry, type NewSource } from './feeds.ts';
+import type { Transcript } from './transcripts.ts';
+
+export const FIRST_SYNC_ITEMS = 3; // a new source starts with this many unread items
+export const KEEP_READ_DAYS = 30; // read items are deleted this long after being marked read
+export const MAX_ATTEMPTS = 3; // downloads of a page, or summaries of a video, before giving up
+export const FULL_TEXT_CHARS = 1000; // feed content at least this long is used as the article
+export const MAX_TRANSCRIPTS = 30; // transcripts fetched per sync, newest videos first
+export const TRANSCRIPT_DAYS = 2; // captions can come hours after the upload: tried this long
+export const SUMMARY_DAYS = 7; // with summaries on, unread videos added this recently get one
+
+// How the reader sets articles (Settings > Reader); style.css has the rules.
+export const READER_STYLES = ['editorial', 'modern', 'book', 'system'] as const;
+export const DEFAULT_READER_STYLE = 'editorial';
+
+// Tests move time forward.
+export const clock = { now: (): number => Math.floor(Date.now() / 1000) };
+
+// Each entry upgrades the schema by one version (PRAGMA user_version); later
+// versions add to the end, so a database of any age catches up.
+const MIGRATIONS = [
+  `
+CREATE TABLE sources (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,          -- feed | youtube | sitemap
+  platform TEXT,               -- substack | beehiiv | youtube | NULL
+  site TEXT NOT NULL,          -- host without www., picks the cleanup rules
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,           -- the page the source stands for
+  fetch_url TEXT NOT NULL UNIQUE,
+  added_at INTEGER NOT NULL,
+  synced_at INTEGER,
+  error TEXT
+);
+CREATE TABLE items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: image addresses contain it
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL,          -- article | video
+  state TEXT NOT NULL,         -- seen | video | fetch | clean | ready | failed
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  published INTEGER,
+  added_at INTEGER NOT NULL,
+  read_at INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  raw TEXT,                    -- downloaded HTML waiting for cleanup
+  raw_is_page INTEGER,         -- 1 web page, 0 feed content
+  content TEXT,                -- cleaned HTML with local images
+  removed TEXT,                -- JSON: what the cleanup took out
+  error TEXT,
+  UNIQUE (source_id, key)
+);
+CREATE INDEX items_state ON items(state);
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE videos (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  transcript TEXT,             -- JSON: {language, auto, paragraphs: [[seconds, text]]}
+  transcript_error TEXT,       -- why there is none (yet)
+  first_failed INTEGER,        -- the first try without one; given up TRANSCRIPT_DAYS later
+  summary TEXT,                -- Markdown, from Claude Code
+  summary_template TEXT,       -- the name of the template it followed
+  summary_error TEXT,
+  tries INTEGER NOT NULL DEFAULT 0,  -- failed summaries since the last one made or asked for
+  asked_at INTEGER,            -- asked for in the reader (ns): made first, with template_id
+  template_id INTEGER          -- the template asked for; NULL: the default one
+);
+CREATE TABLE templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, -- never the id of one removed, as the default may be
+  name TEXT NOT NULL,
+  prompt TEXT NOT NULL         -- what the summary is to say
+);
+`,
+];
+
+// The templates Feed starts with, the first the default; Settings > Summaries
+// changes them.
+export const TEMPLATES: [string, string][] = [
+  [
+    'Briefing',
+    'Summarize the video so it can be understood without watching it: its distinctive perspectives, ' +
+      'how the speakers reason, and their examples. Keep it short and easy to scan.\n\n' +
+      'Write these sections, each a heading over a list of two to five points:\n\n' +
+      '- Executive summary: the key points.\n' +
+      '- Key consequences: what follows from what the video says.\n' +
+      '- Key assumptions: what its conclusions rest on.\n' +
+      '- Outside perspective: the video set in relation to the wider picture: what it leaves out, ' +
+      'where its evidence is thin, other views, and commercial interests behind it.\n' +
+      '- Relevance to Germany: the points of the executive summary, updated with what is relevant to ' +
+      'or different for a private person living in Germany, born between 1985 and 1995.\n\n' +
+      'Start each point with its gist in bold, then explain it in one or two short sentences. Where a ' +
+      'point comes from one part of the video, end it with the time that part begins, as in [4:05].\n\n' +
+      'Show how the speakers arrive at their conclusions: their assumptions, disagreements and ' +
+      'qualifications, and claims they revise later. Promotional introductions and teaser clips repeat ' +
+      'the video; they are not further evidence. Leave out advertisements unless a commercial interest ' +
+      'affects the discussion. Say so where a passage seems to be missing, where it is unclear who is ' +
+      'speaking, or where a transcription error could change the meaning.\n\n' +
+      'Write in the language of the video.',
+  ],
+  [
+    'Key points',
+    'Start with two or three sentences on what the video is about and what it concludes.\n\n' +
+      'Then list the key points in the order they come up: the claims, arguments, numbers and ' +
+      'recommendations that matter. Start each with the time it begins, as in "- [4:05] …".\n\n' +
+      'Leave out sponsor segments, requests to like and subscribe, and channel news.\n\n' +
+      'Write in English.',
+  ],
+  [
+    'Worth watching?',
+    'Say in a short paragraph who the video is for and whether it is worth watching in full, ' +
+      'or whether reading about it is enough.\n\n' +
+      'Then list what only watching gives: demonstrations, visuals, or parts that depend on how ' +
+      'they are told. Start each with the time it begins. If there is nothing like that, say so ' +
+      'in one sentence.\n\n' +
+      'Write in English.',
+  ],
+];
+
+export interface Source {
+  id: number;
+  kind: string;
+  platform: string | null;
+  site: string;
+  title: string;
+  url: string;
+  fetch_url: string;
+  added_at: number;
+  synced_at: number | null;
+  error: string | null;
+}
+
+export interface Template {
+  id: number;
+  name: string;
+  prompt: string;
+}
+
+export interface VideoToSummarize {
+  id: number;
+  title: string;
+  published: number | null;
+  channel: string;
+  transcript: Transcript;
+  asked_at: number | null;
+  template_id: number | null;
+}
+
+type Row = Record<string, unknown>;
+type Params = Record<string, SQLInputValue> | SQLInputValue[];
+
+export class Store {
+  readonly dir: string;
+  readonly images: string;
+  private db: DatabaseSync;
+
+  constructor(dataDir: string) {
+    this.dir = path.resolve(dataDir);
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(this.dir, 0o700);
+    this.images = path.join(this.dir, 'images');
+    fs.mkdirSync(this.images, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path.join(this.dir, 'feed.db'));
+    this.db.exec('PRAGMA journal_mode=WAL');
+    this.db.exec('PRAGMA foreign_keys=ON');
+    this.db.exec('PRAGMA busy_timeout=5000');
+    this.migrate();
+    // Once: the templates removed later do not come back.
+    if (this.setting('templates') === null) {
+      const added = TEMPLATES.map(([name, prompt]) => this.addTemplate(name, prompt));
+      this.setDefaultTemplate(added[0]);
+      this.setSetting('templates', 'added');
+    }
+  }
+
+  private migrate(): void {
+    const version = Number((this.db.prepare('PRAGMA user_version').get() as Row).user_version);
+    for (let next = version; next < MIGRATIONS.length; next++) {
+      this.transaction(() => {
+        this.db.exec(MIGRATIONS[next]);
+        this.db.exec(`PRAGMA user_version = ${next + 1}`);
+      });
+    }
+  }
+
+  close(): void {
+    if (this.db.isOpen) this.db.close();
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  query<T = Row>(sql: string, params: Params = []): T[] {
+    const statement = this.db.prepare(sql);
+    const rows = Array.isArray(params) ? statement.all(...params) : statement.all(params);
+    // Plain objects: SQLite's rows have no prototype.
+    return rows.map((row) => ({ ...row }) as T);
+  }
+
+  run(sql: string, params: Params = []): { changes: number; lastInsertRowid: number } {
+    const statement = this.db.prepare(sql);
+    const result = Array.isArray(params) ? statement.run(...params) : statement.run(params);
+    return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
+  }
+
+  // --- settings
+
+  setting(key: string): string | null {
+    const rows = this.query<{ value: string }>('SELECT value FROM settings WHERE key = ?', [key]);
+    return rows.length ? rows[0].value : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', [key, value]);
+  }
+
+  readerStyle(): string {
+    const style = this.setting('reader_style');
+    return style && (READER_STYLES as readonly string[]).includes(style) ? style : DEFAULT_READER_STYLE;
+  }
+
+  setReaderStyle(style: string): void {
+    this.setSetting('reader_style', style);
+  }
+
+  /** Whether new videos get a summary by themselves (Settings > Summaries);
+   * off until turned on, as it sends their transcripts out. */
+  summariesOn(): boolean {
+    return this.setting('summaries') === 'on';
+  }
+
+  setSummaries(on: boolean): void {
+    this.setSetting('summaries', on ? 'on' : 'off');
+  }
+
+  // --- templates: what a summary is to say. Summaries made by themselves
+  // follow the default one; the reader can ask for any.
+
+  templates(): Template[] {
+    return this.query<Template>('SELECT id, name, prompt FROM templates ORDER BY name COLLATE NOCASE, id');
+  }
+
+  template(id: number): Template | null {
+    return this.query<Template>('SELECT id, name, prompt FROM templates WHERE id = ?', [id])[0] ?? null;
+  }
+
+  /** The one chosen in Settings, or the first when that was removed; null
+   * without templates. */
+  defaultTemplate(): Template | null {
+    const chosen = this.setting('summary_template');
+    const found = chosen && /^\d+$/.test(chosen) ? this.template(Number(chosen)) : null;
+    return found ?? this.templates()[0] ?? null;
+  }
+
+  setDefaultTemplate(id: number): void {
+    this.setSetting('summary_template', String(id));
+  }
+
+  addTemplate(name: string, prompt: string): number {
+    return this.run('INSERT INTO templates (name, prompt) VALUES (?, ?)', [name, prompt]).lastInsertRowid;
+  }
+
+  changeTemplate(id: number, name: string, prompt: string): boolean {
+    return this.run('UPDATE templates SET name = ?, prompt = ? WHERE id = ?', [name, prompt, id]).changes > 0;
+  }
+
+  removeTemplate(id: number): boolean {
+    return this.run('DELETE FROM templates WHERE id = ?', [id]).changes > 0;
+  }
+
+  // --- sources
+
+  source(id: number): Source | null {
+    return this.query<Source>('SELECT * FROM sources WHERE id = ?', [id])[0] ?? null;
+  }
+
+  sources(): Source[] {
+    return this.query<Source>('SELECT * FROM sources ORDER BY title COLLATE NOCASE');
+  }
+
+  /** The source with this page or feed address, if there is one. */
+  sourceAt(url: string): Source | null {
+    return this.query<Source>('SELECT * FROM sources WHERE url = ? OR fetch_url = ? LIMIT 1', [url, url])[0] ?? null;
+  }
+
+  addSource(source: NewSource): number {
+    if (this.query('SELECT id FROM sources WHERE fetch_url = ?', [source.fetch_url]).length) {
+      throw new FetchError(`${source.title} is already a source`);
+    }
+    return this.run(
+      'INSERT INTO sources (kind, platform, site, title, url, fetch_url, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [source.kind, source.platform, source.site, source.title, source.url, source.fetch_url, clock.now()],
+    ).lastInsertRowid;
+  }
+
+  deleteSource(id: number): void {
+    const ids = this.query<{ id: number }>('SELECT id FROM items WHERE source_id = ?', [id]).map((r) => r.id);
+    this.run('DELETE FROM sources WHERE id = ?', [id]);
+    for (const itemId of ids) this.removeImages(itemId);
+  }
+
+  syncFailed(id: number, error: string): void {
+    this.run('UPDATE sources SET error = ? WHERE id = ?', [error, id]);
+  }
+
+  /** Stores the entries of a source's sync not seen before and marks the
+   * source synced; returns how many show up as new. A source's first sync
+   * shows only its newest FIRST_SYNC_ITEMS; the others are kept as seen, so
+   * they never show up later. */
+  addEntries(sourceId: number, entries: Entry[]): number {
+    if (!this.source(sourceId)) return 0; // removed meanwhile
+    return this.transaction(() => {
+      let added = 0;
+      const first = !this.query('SELECT 1 FROM items WHERE source_id = ? LIMIT 1', [sourceId]).length;
+      entries.forEach((entry, index) => {
+        if (this.query('SELECT 1 FROM items WHERE source_id = ? AND key = ?', [sourceId, entry.key]).length) return;
+        let state: string;
+        let raw: string | null = null;
+        let rawIsPage: number | null = null;
+        if (first && index >= FIRST_SYNC_ITEMS) state = 'seen';
+        else if (entry.kind === 'video') state = 'video';
+        else if (entry.content && cleanText(entry.content).length >= FULL_TEXT_CHARS) [state, raw, rawIsPage] = ['clean', entry.content, 0];
+        else state = 'fetch';
+        this.run(
+          'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [sourceId, entry.key, entry.kind, state, entry.title || entry.url, entry.url, entry.published, clock.now(), raw, rawIsPage],
+        );
+        if (state !== 'seen') added++;
+      });
+      this.run('UPDATE sources SET synced_at = ?, error = NULL WHERE id = ?', [clock.now(), sourceId]);
+      return added;
+    });
+  }
+
+  // --- items: an entry is stored as seen (never shown), video, or as an
+  // article that goes fetch -> clean -> ready; fetch and clean may end in
+  // failed. Read items go back to seen after KEEP_READ_DAYS, so they never
+  // return.
+
+  // A video waits for a summary when it has a transcript and has not failed
+  // MAX_ATTEMPTS times since: when the reader asked for one, or with
+  // summaries on, when it is new (unread, added in the last SUMMARY_DAYS) and
+  // has none. In SQL over items i and videos v, with waiting().
+  static WAITING =
+    '(v.transcript IS NOT NULL AND v.tries < :tries AND (v.asked_at IS NOT NULL' +
+    ' OR (:auto AND v.summary IS NULL AND i.read_at IS NULL AND i.added_at > :since)))';
+  // Where a video's summary is: waiting, ready, failed, or NULL (none).
+  static SUMMARY_STATE =
+    `CASE WHEN v.item_id IS NULL THEN NULL WHEN ${Store.WAITING} THEN 'waiting'` +
+    " WHEN v.tries >= :tries THEN 'failed' WHEN v.summary IS NOT NULL THEN 'ready' END AS summary_state";
+
+  private waiting(): Record<string, SQLInputValue> {
+    return { tries: MAX_ATTEMPTS, auto: this.summariesOn() ? 1 : 0, since: clock.now() - SUMMARY_DAYS * 86400 };
+  }
+
+  items(): Row[] {
+    return this.query(
+      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error,' +
+        ` ${Store.SUMMARY_STATE} FROM items i LEFT JOIN videos v ON v.item_id = i.id WHERE i.state != 'seen'` +
+        ' ORDER BY COALESCE(i.published, i.added_at) DESC, i.id DESC',
+      this.waiting(),
+    );
+  }
+
+  /** An item with its article, or a video with its transcript and summary. */
+  item(id: number): Row | null {
+    const rows = this.query(
+      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at,' +
+        ' i.error, i.content, i.removed, v.transcript, v.transcript_error, v.summary, v.summary_template,' +
+        ` v.summary_error, ${Store.SUMMARY_STATE} FROM items i LEFT JOIN videos v ON v.item_id = i.id` +
+        " WHERE i.id = :id AND i.state != 'seen'",
+      { ...this.waiting(), id },
+    );
+    if (!rows.length) return null;
+    const item = rows[0];
+    item.transcript = item.transcript ? JSON.parse(item.transcript as string) : null;
+    item.removed = item.removed ? JSON.parse(item.removed as string) : null;
+    return item;
+  }
+
+  /** Articles whose page is to be downloaded, with their source's kind. */
+  pagesToFetch(): { id: number; url: string; source_kind: string }[] {
+    return this.query(
+      "SELECT i.id, i.url, s.kind AS source_kind FROM items i JOIN sources s ON s.id = i.source_id WHERE i.state = 'fetch' AND i.attempts < ?",
+      [MAX_ATTEMPTS],
+    );
+  }
+
+  /** Keeps a downloaded page for cleanup. `url` is the address after
+   * redirects: the cleanup resolves relative links and images against it. */
+  pageFetched(id: number, url: string, page: string, title: string | null = null): void {
+    this.run(
+      "UPDATE items SET state = 'clean', raw = ?, raw_is_page = 1, error = NULL, url = ?," +
+        " title = COALESCE(NULLIF(?, ''), title) WHERE id = ? AND state = 'fetch'",
+      [page, url, title, id],
+    );
+  }
+
+  /** Counts a failed download; after MAX_ATTEMPTS the article failed. */
+  pageFailed(id: number, error: string): void {
+    this.run(
+      'UPDATE items SET attempts = attempts + 1, error = ?,' +
+        " state = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE state END WHERE id = ? AND state = 'fetch'",
+      [error, MAX_ATTEMPTS, id],
+    );
+  }
+
+  /** Articles waiting for cleanup, with what the cleanup needs to know. */
+  pending(): { id: number; title: string; url: string; site: string; platform: string | null; page: boolean }[] {
+    const rows = this.query<{ id: number; title: string; url: string; site: string; platform: string | null; raw_is_page: number }>(
+      "SELECT i.id, i.title, i.url, i.raw_is_page, s.site, s.platform FROM items i JOIN sources s ON s.id = i.source_id WHERE i.state = 'clean' ORDER BY i.id",
+    );
+    return rows.map(({ raw_is_page, ...rest }) => ({ ...rest, page: Boolean(raw_is_page) }));
+  }
+
+  /** The HTML of an article waiting for cleanup; null for any other. */
+  raw(id: number): string | null {
+    const rows = this.query<{ raw: string }>("SELECT raw FROM items WHERE id = ? AND state = 'clean'", [id]);
+    return rows.length ? rows[0].raw : null;
+  }
+
+  /** Saves a cleaned article with its images (name -> bytes). False when it
+   * is no longer waiting for cleanup, as when its source was removed
+   * meanwhile; then nothing is saved. */
+  saveArticle(id: number, content: string, removed: Record<string, number>, images: Map<string, Buffer>): boolean {
+    if (this.raw(id) === null) return false;
+    this.removeImages(id);
+    if (images.size) {
+      const folder = path.join(this.images, String(Math.trunc(id)));
+      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      for (const [name, data] of images) fs.writeFileSync(path.join(folder, name), data, { mode: 0o600 });
+    }
+    this.run("UPDATE items SET state = 'ready', raw = NULL, content = ?, removed = ?, error = NULL WHERE id = ?", [content, JSON.stringify(removed), id]);
+    return true;
+  }
+
+  /** Marks an article waiting for cleanup failed; false for any other. */
+  cleanupFailed(id: number, error: string): boolean {
+    return this.run("UPDATE items SET state = 'failed', raw = NULL, error = ? WHERE id = ? AND state = 'clean'", [error, id]).changes > 0;
+  }
+
+  /** Marks items read now, or unread. Items already read keep their time. */
+  markRead(ids: number[], read: boolean): void {
+    const stamp = clock.now();
+    this.transaction(() => {
+      for (const id of ids) {
+        if (read) this.run("UPDATE items SET read_at = ? WHERE id = ? AND read_at IS NULL AND state != 'seen'", [stamp, id]);
+        else this.run("UPDATE items SET read_at = NULL WHERE id = ? AND state != 'seen'", [id]);
+      }
+    });
+  }
+
+  // --- videos: the transcript comes during a sync, the summary afterwards
+  // from Claude Code (summarizer.ts).
+
+  /** Videos without a transcript, newest first. Each sync tries again for
+   * TRANSCRIPT_DAYS, as YouTube adds captions after the upload. */
+  transcriptsToFetch(): { id: number; url: string }[] {
+    return this.query(
+      'SELECT i.id, i.url FROM items i LEFT JOIN videos v ON v.item_id = i.id' +
+        " WHERE i.kind = 'video' AND i.state = 'video' AND v.transcript IS NULL" +
+        ' AND (v.first_failed IS NULL OR v.first_failed > ?)' +
+        ' ORDER BY COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT ?',
+      [clock.now() - TRANSCRIPT_DAYS * 86400, MAX_TRANSCRIPTS],
+    );
+  }
+
+  transcriptFetched(id: number, transcript: Transcript): void {
+    this.run(
+      "INSERT INTO videos (item_id, transcript) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
+        ' ON CONFLICT (item_id) DO UPDATE SET transcript = excluded.transcript, transcript_error = NULL',
+      [JSON.stringify(transcript), id],
+    );
+  }
+
+  transcriptFailed(id: number, error: string): void {
+    this.run(
+      "INSERT INTO videos (item_id, transcript_error, first_failed) SELECT id, ?, ? FROM items WHERE id = ? AND state = 'video'" +
+        ' ON CONFLICT (item_id) DO UPDATE SET transcript_error = excluded.transcript_error,' +
+        ' first_failed = COALESCE(videos.first_failed, excluded.first_failed)',
+      [error, clock.now(), id],
+    );
+  }
+
+  /** The video to summarize next, with what the summary needs: those asked
+   * for in the reader first, the last asked first, then the newest. */
+  nextSummary(): VideoToSummarize | null {
+    const rows = this.query<Omit<VideoToSummarize, 'transcript'> & { transcript: string }>(
+      'SELECT i.id, i.title, i.published, s.title AS channel, v.transcript, v.asked_at, v.template_id' +
+        ' FROM items i JOIN videos v ON v.item_id = i.id JOIN sources s ON s.id = i.source_id' +
+        ` WHERE i.state = 'video' AND ${Store.WAITING}` +
+        ' ORDER BY v.asked_at IS NULL, v.asked_at DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT 1',
+      this.waiting(),
+    );
+    if (!rows.length) return null;
+    return { ...rows[0], transcript: JSON.parse(rows[0].transcript) };
+  }
+
+  waitingSummaries(): number {
+    const sql = `SELECT COUNT(*) AS n FROM items i JOIN videos v ON v.item_id = i.id WHERE i.state = 'video' AND ${Store.WAITING}`;
+    return Number(this.query<{ n: number }>(sql, this.waiting())[0].n);
+  }
+
+  /** Asks for a summary that follows a template (null: the default). False
+   * for a video without a transcript, or anything else. */
+  askSummary(id: number, templateId: number | null): boolean {
+    return this.run(
+      'UPDATE videos SET asked_at = ?, template_id = ?, tries = 0, summary_error = NULL' +
+        " WHERE item_id = ? AND transcript IS NOT NULL AND item_id IN (SELECT id FROM items WHERE state = 'video')",
+      [askStamp(), templateId, id],
+    ).changes > 0;
+  }
+
+  /** Saves a summary made for an ask from the reader at `askedAt` (or by
+   * itself, null). An ask that came while it was made stays. */
+  summaryMade(id: number, askedAt: number | null, summary: string, templateName: string): void {
+    this.run(
+      'UPDATE videos SET summary = ?, summary_template = ?, summary_error = NULL, tries = 0,' +
+        ' template_id = CASE WHEN asked_at IS ? THEN NULL ELSE template_id END,' +
+        ' asked_at = CASE WHEN asked_at IS ? THEN NULL ELSE asked_at END WHERE item_id = ?',
+      [summary, templateName, askedAt, askedAt, id],
+    );
+  }
+
+  /** Counts a failed summary; after MAX_ATTEMPTS the video waits no more,
+   * and the ask from the reader is over. Not counted when it was asked for
+   * again in the meantime. */
+  summaryFailed(id: number, askedAt: number | null, error: string): void {
+    this.run(
+      'UPDATE videos SET summary_error = ?, tries = tries + 1,' +
+        ' asked_at = CASE WHEN tries + 1 >= ? THEN NULL ELSE asked_at END WHERE item_id = ? AND asked_at IS ?',
+      [error, MAX_ATTEMPTS, id, askedAt],
+    );
+  }
+
+  removeImages(id: number): void {
+    fs.rmSync(path.join(this.images, String(Math.trunc(id))), { recursive: true, force: true });
+  }
+
+  /** Deletes items read before `before`; keeps the seen markers. */
+  prune(before: number): number {
+    const ids = this.query<{ id: number }>("SELECT id FROM items WHERE read_at IS NOT NULL AND read_at < ? AND state != 'seen'", [before]).map((r) => r.id);
+    this.transaction(() => {
+      for (const id of ids) {
+        // A small marker stays, so the entry is not added again.
+        this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL WHERE id = ?", [id]);
+        this.run('DELETE FROM videos WHERE item_id = ?', [id]);
+      }
+    });
+    for (const id of ids) this.removeImages(id);
+    return ids.length;
+  }
+}
+
+// Asks are ordered by when they came, in microseconds (two asks in the same
+// millisecond keep their order), always rising.
+let lastAsk = 0;
+function askStamp(): number {
+  const now = Math.floor(performance.timeOrigin * 1000 + performance.now() * 1000);
+  lastAsk = Math.max(now, lastAsk + 1);
+  return lastAsk;
+}

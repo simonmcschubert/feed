@@ -1,0 +1,152 @@
+// A sync: fetches the sources, then the pages of new articles and the
+// transcripts of new videos, and cleans up and saves the articles with their
+// images. The summarizer follows after each sync.
+
+import { clean, downloadImages, type Pending } from './articles.ts';
+import { FetchError, decodeHtml, fetchUrl } from './fetch.ts';
+import { MAX_PAGE, fetchEntries, headInfo, pageTitle } from './feeds.ts';
+import { Lock, mapLimit } from './limit.ts';
+import { KEEP_READ_DAYS, clock, type Store } from './store.ts';
+import { fetchTranscript } from './transcripts.ts';
+
+const WORKERS = 6;
+const CLEANERS = 3;
+
+// Tests stand in for these.
+export const steps = { fetchEntries, fetchTranscript };
+
+export interface SyncResult {
+  added: number;
+  errors: Record<number, string>;
+  saved: number; // articles cleaned up and saved
+  failed: number; // articles that could not be saved
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export async function sync(store: Store, sourceIds: number[] | null = null): Promise<SyncResult> {
+  let sources = store.sources();
+  if (sourceIds) sources = sources.filter((s) => sourceIds.includes(s.id));
+  const results = await mapLimit(sources, WORKERS, async (source) => {
+    try {
+      return { entries: await steps.fetchEntries(source), error: null };
+    } catch (error) {
+      if (!(error instanceof FetchError)) throw error;
+      return { entries: null, error: error.message };
+    }
+  });
+  let added = 0;
+  const errors: Record<number, string> = {};
+  sources.forEach((source, index) => {
+    const { entries, error } = results[index];
+    if (error !== null || !entries) {
+      store.syncFailed(source.id, error ?? 'failed');
+      errors[source.id] = error ?? 'failed';
+    } else {
+      added += store.addEntries(source.id, entries);
+    }
+  });
+
+  await Promise.all([
+    mapLimit(store.pagesToFetch(), WORKERS, async (item) => {
+      try {
+        const page = await fetchUrl(item.url, MAX_PAGE, { accept: 'text/html,application/xhtml+xml' });
+        const text = decodeHtml(page.body, page.contentType);
+        const title = item.source_kind === 'sitemap' ? pageTitle(headInfo(text)) : null;
+        store.pageFetched(item.id, page.url, text, title);
+      } catch (error) {
+        if (!(error instanceof FetchError)) throw error;
+        store.pageFailed(item.id, error.message);
+      }
+    }),
+    mapLimit(store.transcriptsToFetch(), WORKERS, async (item) => {
+      try {
+        store.transcriptFetched(item.id, await steps.fetchTranscript(item.url));
+      } catch (error) {
+        if (!(error instanceof FetchError)) throw error;
+        store.transcriptFailed(item.id, error.message);
+      }
+    }),
+  ]);
+
+  const { saved, failed } = await saveArticles(store);
+  store.prune(clock.now() - KEEP_READ_DAYS * 86400);
+  return { added, errors, saved, failed };
+}
+
+/** Cleans up the articles waiting for it and saves them with their images. */
+export async function saveArticles(store: Store): Promise<{ saved: number; failed: number }> {
+  let saved = 0;
+  let failed = 0;
+  await mapLimit(store.pending(), CLEANERS, async (item: Pending) => {
+    const raw = store.raw(item.id);
+    if (raw === null) return;
+    let result: { html: string; removed: Record<string, number> };
+    try {
+      result = clean(raw, item);
+    } catch (error) {
+      if (store.cleanupFailed(item.id, `Cleanup failed: ${message(error)}`.slice(0, 500))) failed++;
+      return;
+    }
+    if (!result.html.trim()) {
+      if (store.cleanupFailed(item.id, 'No article text found')) failed++;
+      return;
+    }
+    const { html, images } = await downloadImages(item.id, result.html);
+    if (store.saveArticle(item.id, html, result.removed, images)) saved++;
+  });
+  return { saved, failed };
+}
+
+/** Runs syncs one at a time: on start, every `everyMinutes`, and when asked.
+ * Asked while one runs, the answer is that one's. */
+export class Syncer {
+  readonly lock = new Lock(); // also held while a source is removed
+  private current: Promise<SyncResult> | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  last: { at: number; added: number; errors: number } | null = null;
+  readonly store: Store;
+  readonly after: () => void;
+  readonly log: (line: string) => void;
+
+  constructor(store: Store, after: () => void, log: (line: string) => void = () => {}) {
+    this.store = store;
+    this.after = after; // the summarizer's turn
+    this.log = log;
+  }
+
+  get syncing(): boolean {
+    return this.current !== null;
+  }
+
+  /** The sync running now, or a new one. */
+  run(): Promise<SyncResult> {
+    if (this.current) return this.current;
+    const started = Date.now();
+    this.current = this.lock.run(() => sync(this.store)).then((result) => {
+      const failed = Object.keys(result.errors).length;
+      this.last = { at: clock.now(), added: result.added, errors: failed };
+      this.log(`sync: ${result.added} new, ${result.saved} articles saved, ${result.failed} not saved, ${failed} sources failed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+      for (const [id, error] of Object.entries(result.errors)) this.log(`sync: source ${id}: ${error}`);
+      return result;
+    }).finally(() => {
+      this.current = null;
+      this.after();
+    });
+    return this.current;
+  }
+
+  /** Syncs now and then every `everyMinutes` (0: only when asked). */
+  start(everyMinutes: number): void {
+    const tick = () => {
+      this.run().catch((error) => this.log(`sync failed: ${(error as Error)?.stack ?? error}`));
+    };
+    tick();
+    if (everyMinutes > 0) this.timer = setInterval(tick, everyMinutes * 60_000);
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+}

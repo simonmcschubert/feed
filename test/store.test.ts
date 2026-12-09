@@ -1,0 +1,111 @@
+// The way of an article and a video through the store, without HTTP.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { beforeEach, test } from 'node:test';
+import { imageType } from '../src/articles.ts';
+import { MAX_ATTEMPTS, Store } from '../src/store.ts';
+import { clockTime } from '../src/summarizer.ts';
+import { captionTrack, paragraphs, videoId } from '../src/transcripts.ts';
+import { LONG, PNG, json3, tempDir } from './helpers.ts';
+
+let store: Store;
+let sourceId: number;
+
+beforeEach((t) => {
+  const context = t as unknown as { after: (fn: () => void) => void };
+  const dir = tempDir(context);
+  store = new Store(path.join(dir, 'data'));
+  context.after(() => store.close());
+  sourceId = store.addSource({ kind: 'feed', platform: null, site: 'example.com', title: 'Example', url: 'https://example.com/', fetch_url: 'https://example.com/feed' });
+});
+
+function article(content: string | null = null): number {
+  store.addEntries(sourceId, [{ key: 'one', title: 'One', url: 'https://example.com/one', published: null, kind: 'article', content }]);
+  return store.items()[0].id as number;
+}
+
+test('the data directory is only for its owner, and the schema has a version', () => {
+  assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(store.images).mode & 0o777, 0o700);
+  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 1);
+});
+
+test('an article is downloaded, cleaned and saved with its images', () => {
+  const id = article();
+  assert.deepEqual(store.pagesToFetch(), [{ id, url: 'https://example.com/one', source_kind: 'feed' }]);
+  store.pageFetched(id, 'https://example.com/one/', '<p>Page</p>');
+  assert.deepEqual(store.pagesToFetch(), []);
+  assert.deepEqual(store.pending().map((i) => [i.url, i.page]), [['https://example.com/one/', true]]);
+  assert.equal(store.raw(id), '<p>Page</p>');
+  assert.ok(store.saveArticle(id, '<p>Clean</p>', { ad: 1 }, new Map([['0.png', PNG]])));
+  const item = store.item(id)!;
+  assert.deepEqual([item.state, item.content, item.removed], ['ready', '<p>Clean</p>', { ad: 1 }]);
+  assert.deepEqual(fs.readFileSync(path.join(store.images, String(id), '0.png')), PNG);
+  assert.deepEqual([store.raw(id), store.pending()], [null, []]);
+});
+
+test('full text in the feed goes straight to cleanup', () => {
+  const id = article(LONG);
+  assert.deepEqual(store.pagesToFetch(), []);
+  assert.deepEqual(store.pending().map((i) => [i.id, i.page]), [[id, false]]);
+});
+
+test('a page that cannot be downloaded three times fails', () => {
+  const id = article();
+  for (let i = 0; i < MAX_ATTEMPTS; i++) {
+    assert.equal(store.pagesToFetch().length, 1);
+    store.pageFailed(id, 'HTTP 500');
+  }
+  assert.deepEqual(store.pagesToFetch(), []);
+  assert.deepEqual([store.item(id)!.state, store.item(id)!.error], ['failed', 'HTTP 500']);
+});
+
+test('nothing is saved for a removed source', () => {
+  const id = article(LONG);
+  store.deleteSource(sourceId);
+  assert.equal(store.saveArticle(id, '<p>Clean</p>', {}, new Map([['0.png', PNG]])), false);
+  assert.equal(store.cleanupFailed(id, 'No article text found'), false);
+  assert.deepEqual([store.items(), fs.readdirSync(store.images)], [[], []]);
+});
+
+test('a new source shows its three newest entries; the others never show up', () => {
+  const entries = [1, 2, 3, 4, 5].map((n) => ({ key: `k${n}`, title: `T${n}`, url: `https://example.com/${n}`, published: 100 - n, kind: 'video' as const, content: null }));
+  assert.equal(store.addEntries(sourceId, entries), 3);
+  assert.deepEqual(store.items().map((i) => i.title), ['T1', 'T2', 'T3']);
+  assert.equal(store.addEntries(sourceId, entries), 0);
+});
+
+test('the captions and paragraphs of a transcript', () => {
+  const en = { languageCode: 'en' };
+  const de = { languageCode: 'de' };
+  const asr = { languageCode: 'en', kind: 'asr' };
+  const answer = (tracks: object[], audio?: number) => {
+    const captions: Record<string, unknown> = { captionTracks: tracks };
+    if (audio !== undefined) Object.assign(captions, { audioTracks: [{ defaultCaptionTrackIndex: audio }], defaultAudioTrackIndex: 0 });
+    return { captions: { playerCaptionsTracklistRenderer: captions } };
+  };
+  assert.equal(captionTrack(answer([de, en, asr], 1)), en);
+  assert.equal(captionTrack(answer([de, asr])), asr);
+  assert.equal(captionTrack(answer([de, en], 7)), de);
+  assert.equal(captionTrack({ playabilityStatus: { status: 'OK' } }), null);
+  assert.equal(captionTrack(answer([])), null);
+  // Without full stops, a paragraph ends after twice PARAGRAPH_SECONDS.
+  const events = JSON.parse(json3(...Array.from({ length: 15 }, (_, i) => [i * 10, 'and so on'] as [number, string]))).events;
+  assert.deepEqual(paragraphs(events).map(([start]) => start), [0, 70, 140]);
+  assert.equal(videoId('https://www.youtube.com/watch?v=abcdefghijk&t=10s'), 'abcdefghijk');
+  assert.equal(videoId('https://youtu.be/abcdefghijk'), 'abcdefghijk');
+  assert.equal(videoId('https://www.youtube.com/@channel'), null);
+  assert.deepEqual([clockTime(245), clockTime(3750), clockTime(7)], ['4:05', '1:02:30', '0:07']);
+});
+
+test('images are checked to be pictures', () => {
+  assert.equal(imageType(PNG), 'png');
+  assert.equal(imageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'jpg');
+  assert.equal(imageType(Buffer.from('GIF89a....')), 'gif');
+  assert.equal(imageType(Buffer.from('RIFF....WEBPVP8 ')), 'webp');
+  assert.equal(imageType(Buffer.from('....ftypavif....')), 'avif');
+  assert.equal(imageType(Buffer.from('<svg onload=alert(1)>')), null);
+  assert.equal(imageType(Buffer.from('<html>')), null);
+});

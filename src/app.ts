@@ -1,0 +1,256 @@
+// The HTTP side: the page, the API and the saved images.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { Hono, type Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
+import { IMAGE_TYPES } from './articles.ts';
+import { FetchError } from './fetch.ts';
+import { resolveSource } from './feeds.ts';
+import type { Guard } from './guard.ts';
+import { ValidationError, importData, templateFields } from './importer.ts';
+import { KEEP_READ_DAYS, READER_STYLES, type Store } from './store.ts';
+import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
+import { sync, type Syncer } from './sync.ts';
+
+export const APP_DIR = path.resolve(import.meta.dirname, '..', 'app');
+const MAX_BODY = 20 * 1024 * 1024;
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+
+// The page loads nothing from outside this server: articles are read from
+// local copies, and the browser refuses anything else.
+export const CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; " +
+  "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const FONTS = ['source-serif-4', 'source-serif-4-italic', 'inter', 'inter-italic', 'literata', 'literata-italic'];
+export const STATIC: Record<string, [string, string]> = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+  '/app.mjs': ['app.mjs', 'text/javascript; charset=utf-8'],
+  '/markdown.mjs': ['markdown.mjs', 'text/javascript; charset=utf-8'],
+  '/links.mjs': ['links.mjs', 'text/javascript; charset=utf-8'],
+  '/icon.svg': ['icon.svg', 'image/svg+xml'],
+  '/icon-192.png': ['icon-192.png', 'image/png'],
+  '/icon-512.png': ['icon-512.png', 'image/png'],
+  '/manifest.webmanifest': ['manifest.webmanifest', 'application/manifest+json'],
+  ...Object.fromEntries(FONTS.map((name) => [`/fonts/${name}.woff2`, [`fonts/${name}.woff2`, 'font/woff2']])),
+};
+
+export interface Deps {
+  store: Store;
+  syncer: Syncer;
+  summarizer: Summarizer;
+  guard: () => Guard;
+  syncMinutes: number;
+  appDir?: string;
+  log: (line: string) => void;
+}
+
+async function readJson(c: Context): Promise<Record<string, unknown>> {
+  if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/json')) throw new ValidationError('Send JSON');
+  let body: unknown;
+  try {
+    const text = await c.req.text();
+    body = JSON.parse(text || '{}');
+  } catch {
+    throw new ValidationError('Invalid JSON');
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new ValidationError('Send a JSON object');
+  return body as Record<string, unknown>;
+}
+
+const isId = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value);
+
+export function createApp(deps: Deps): Hono {
+  const { store, syncer, summarizer } = deps;
+  const appDir = deps.appDir ?? APP_DIR;
+  // The page as it was when the server started: a `git pull` changes the
+  // files, not this server's code, and a page newer than its server may
+  // not load. The deploy script restarts the server.
+  const files = new Map(Object.entries(STATIC).map(([route, [name]]) => [route, fs.readFileSync(path.join(appDir, name))]));
+  const app = new Hono();
+
+  app.use(async (c, next) => {
+    const refused = deps.guard().refuse({
+      method: c.req.method,
+      host: c.req.header('host'),
+      origin: c.req.header('origin'),
+      secFetchSite: c.req.header('sec-fetch-site'),
+      login: c.req.header('tailscale-user-login'),
+    });
+    if (refused) return c.json({ error: refused }, 403, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+    if (Number(c.req.header('content-length') ?? 0) > MAX_BODY) throw new ValidationError('Too large');
+    await next();
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.res.headers.set(name, value);
+    if (!c.res.headers.has('Cache-Control')) c.res.headers.set('Cache-Control', 'no-store');
+  });
+
+  app.onError((error, c) => {
+    if (error instanceof ValidationError) return c.json({ error: error.message }, 400);
+    if (error instanceof FetchError) return c.json({ error: error.message }, 502);
+    if (error instanceof HTTPException) return c.json({ error: error.message }, error.status);
+    try {
+      deps.log(`error in ${c.req.method} ${c.req.path}: ${(error as Error)?.stack ?? error}`);
+    } catch {
+      // nowhere to write it
+    }
+    return c.json({ error: 'Something went wrong; the server log says what' }, 500);
+  });
+
+  app.notFound((c) => c.json({ error: 'Not found' }, 404));
+
+  // --- the page
+
+  for (const [route, [name, type]] of Object.entries(STATIC)) {
+    app.get(route, (c) => {
+      const headers: Record<string, string> = { 'Content-Type': type };
+      if (name.endsWith('.html')) headers['Content-Security-Policy'] = CSP;
+      return c.body(new Uint8Array(files.get(route)!), 200, headers);
+    });
+  }
+
+  app.get('/img/:item{[0-9]+}/:file{[0-9]+\\.[a-z]+}', (c) => {
+    const [number, extension] = c.req.param('file').split('.');
+    const type = IMAGE_TYPES[extension];
+    if (!type) return c.json({ error: 'Not found' }, 404);
+    let body: Buffer;
+    try {
+      body = fs.readFileSync(path.join(store.images, String(Number(c.req.param('item'))), `${Number(number)}.${extension}`));
+    } catch {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    return c.body(new Uint8Array(body), 200, { 'Content-Type': type, 'Cache-Control': 'private, max-age=86400' });
+  });
+
+  // --- reading
+
+  app.get('/api/ping', (c) => c.json({ app: 'feed' }));
+
+  app.get('/api/state', (c) => {
+    const preset = store.defaultTemplate();
+    return c.json({
+      sources: store.sources().map(({ id, kind, platform, site, title, url, synced_at, error }) => ({ id, kind, platform, site, title, url, synced_at, error })),
+      items: store.items(),
+      dataDir: store.dir,
+      keepReadDays: KEEP_READ_DAYS,
+      readerStyle: store.readerStyle(),
+      syncing: syncer.syncing,
+      lastSync: syncer.last,
+      syncMinutes: deps.syncMinutes,
+      templates: store.templates(),
+      summaries: {
+        ...summarizer.snapshot(),
+        on: store.summariesOn(),
+        template: preset ? preset.id : null,
+        waiting: store.waitingSummaries(),
+        model: SUMMARY_MODEL,
+      },
+    });
+  });
+
+  app.get('/api/items/:id{[0-9]+}', (c) => {
+    const item = store.item(Number(c.req.param('id')));
+    return item ? c.json(item) : c.json({ error: 'No such item' }, 404);
+  });
+
+  // --- changes
+
+  app.post('/api/sync', async (c) => c.json(await syncer.run()));
+
+  app.post('/api/sources', async (c) => {
+    const address = (await readJson(c)).url;
+    if (typeof address !== 'string' || !address.trim()) throw new ValidationError('Enter an address');
+    const found = await resolveSource(address);
+    const { id, result } = await syncer.lock.run(async () => {
+      const id = store.addSource(found);
+      return { id, result: await sync(store, [id]) };
+    });
+    summarizer.wake();
+    const source = store.source(id)!;
+    return c.json({ source: { id, kind: source.kind, platform: source.platform, site: source.site, title: source.title }, ...result });
+  });
+
+  app.delete('/api/sources/:id{[0-9]+}', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!store.source(id)) return c.json({ error: 'No such source' }, 404);
+    await syncer.lock.run(() => store.deleteSource(id)); // a running sync would add items to it
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/items/:id{[0-9]+}/read', async (c) => {
+    const { read } = await readJson(c);
+    if (typeof read !== 'boolean') throw new ValidationError('Expected {read: true or false}');
+    store.markRead([Number(c.req.param('id'))], read);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/read', async (c) => {
+    const { ids } = await readJson(c);
+    if (!Array.isArray(ids) || !ids.every(isId)) throw new ValidationError('Expected {ids: [numbers]}');
+    store.markRead(ids, true);
+    return c.json({ ok: true });
+  });
+
+  // Changes any of readerStyle, summaries (on: true) and summaryTemplate
+  // (the default template's id); all or none.
+  app.post('/api/settings', async (c) => {
+    const body = await readJson(c);
+    if (!['readerStyle', 'summaries', 'summaryTemplate'].some((key) => key in body)) {
+      throw new ValidationError('Expected readerStyle, summaries or summaryTemplate');
+    }
+    if ('readerStyle' in body && !(READER_STYLES as readonly unknown[]).includes(body.readerStyle)) {
+      throw new ValidationError(`readerStyle is one of: ${READER_STYLES.join(', ')}`);
+    }
+    if ('summaries' in body && typeof body.summaries !== 'boolean') throw new ValidationError('summaries is true or false');
+    if ('summaryTemplate' in body && !(isId(body.summaryTemplate) && store.template(body.summaryTemplate))) {
+      throw new ValidationError('summaryTemplate is the id of a template');
+    }
+    if ('readerStyle' in body) store.setReaderStyle(body.readerStyle as string);
+    if ('summaries' in body) store.setSummaries(body.summaries as boolean);
+    if ('summaryTemplate' in body) store.setDefaultTemplate(body.summaryTemplate as number);
+    if (body.summaries === true || 'summaryTemplate' in body) summarizer.wake();
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/templates', async (c) => {
+    const { name, prompt } = templateFields(await readJson(c));
+    return c.json({ template: store.template(store.addTemplate(name, prompt)) });
+  });
+
+  app.post('/api/templates/:id{[0-9]+}', async (c) => {
+    const id = Number(c.req.param('id'));
+    const { name, prompt } = templateFields(await readJson(c));
+    if (!store.changeTemplate(id, name, prompt)) return c.json({ error: 'No such template' }, 404);
+    return c.json({ template: store.template(id) });
+  });
+
+  app.delete('/api/templates/:id{[0-9]+}', (c) => {
+    if (!store.removeTemplate(Number(c.req.param('id')))) return c.json({ error: 'No such template' }, 404);
+    return c.json({ ok: true });
+  });
+
+  // Asks for a video's summary, with {template: id}, or the default template
+  // without one. It is made next.
+  app.post('/api/items/:id{[0-9]+}/summarize', async (c) => {
+    const { template } = await readJson(c);
+    if (template !== undefined && template !== null && !(isId(template) && store.template(template))) {
+      throw new ValidationError('template is the id of a template');
+    }
+    if (summarizer.find() === null) return c.json({ error: 'Summaries need Claude Code, which Feed did not find' }, 409);
+    if (!store.askSummary(Number(c.req.param('id')), (template as number | undefined) ?? null)) {
+      return c.json({ error: 'This video has no transcript to summarize' }, 404);
+    }
+    summarizer.wake();
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/import', async (c) => {
+    const result = await importData(store, syncer, await readJson(c));
+    summarizer.wake();
+    deps.log(`import: ${result.sources.added} sources added, ${result.sources.skipped} skipped, ${result.sources.failed.length} failed; ${result.templates.added} templates added`);
+    return c.json(result);
+  });
+
+  return app;
+}
