@@ -58,6 +58,7 @@ test('file names: as the contract says, with a number on a clash', (t) => {
   const dir = tempDir(t as never);
   assert.equal(sanitizeTitle(' A/B: c*d?  "e" <f> | g\\h '), 'A-B- c-d- -e- -f- - g-h');
   assert.equal(Array.from(sanitizeTitle('é'.repeat(150))).length, 100);
+  assert.equal(Array.from(sanitizeTitle('漢'.repeat(90))).length, 66, 'at most 200 bytes, whole characters');
   assert.equal(itemFileName(dir, '2026-12-09', 'Which messenger is most private?'), '2026-12-09 Which messenger is most private-.md');
   fs.writeFileSync(path.join(dir, '2026-12-09 Same.md'), '');
   fs.writeFileSync(path.join(dir, '2026-12-09 Same (2).md'), '');

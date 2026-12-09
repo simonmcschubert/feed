@@ -76,7 +76,10 @@ export function serializeFrontMatter(data: Record<string, Value>): string {
 /** / \ : * ? " < > | become -, whitespace collapsed, trimmed, at most 100 characters. */
 export function sanitizeTitle(title: string): string {
   const cleaned = String(title).replace(/[/\\:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim();
-  return Array.from(cleaned).slice(0, 100).join('').trim();
+  const chars = Array.from(cleaned).slice(0, 100);
+  // File names may be 255 bytes: leave room for the date, a clash suffix and .md.
+  while (Buffer.byteLength(chars.join('')) > 200) chars.pop();
+  return chars.join('').trim();
 }
 
 /** A free `<YYYY-MM-DD> <title>.md` name in dir, with ` (2)`, ` (3)`, … on a clash. */
