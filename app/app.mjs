@@ -94,6 +94,7 @@ async function sync() {
     await api('POST', '/api/sync');
     await load();
     await refreshReader();
+    state.syncing = false;
     setStatus(updated());
   } catch (error) {
     setStatus(error.message);

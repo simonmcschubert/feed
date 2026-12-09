@@ -17,14 +17,8 @@ export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, in
 /** One holder at a time; the others wait their turn. */
 export class Lock {
   private tail: Promise<void> = Promise.resolve();
-  private holders = 0;
-
-  get locked(): boolean {
-    return this.holders > 0;
-  }
 
   async run<T>(work: () => Promise<T> | T): Promise<T> {
-    this.holders++;
     const previous = this.tail;
     let release!: () => void;
     this.tail = new Promise((resolve) => {
@@ -34,7 +28,6 @@ export class Lock {
       await previous;
       return await work();
     } finally {
-      this.holders--;
       release();
     }
   }

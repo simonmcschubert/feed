@@ -98,11 +98,11 @@ function checkUrl(url: URL): void {
   }
 }
 
-function parseUrl(value: string): URL {
+function parseUrl(value: string, base?: URL): URL {
   try {
     // URL writes non-ASCII characters in the path or query as %XX, as some
     // feeds have them.
-    return new URL(value);
+    return new URL(value, base);
   } catch {
     throw new FetchError(`Not a web address: ${value}`);
   }
@@ -132,7 +132,7 @@ export async function fetchUrl(address: string, limit: number, { accept = '*/*',
       throw new FetchError(`Cannot reach ${url.href}: ${(error as Error)?.message ?? error}`);
     }
     if ('location' in result) {
-      url = parseUrl(new URL(result.location, url).href);
+      url = parseUrl(result.location, url);
       if (result.status === 303 || ((result.status === 301 || result.status === 302) && data)) data = undefined;
       continue;
     }
@@ -186,6 +186,9 @@ function request(url: URL, limit: number, accept: string, data: Buffer | undefin
       }
       // The limit counts the unpacked size, too.
       const encoding = String(response.headers['content-encoding'] ?? '').toLowerCase().trim();
+      // An answer cut off midway: the unpacker never ends by itself.
+      response.on('error', fail);
+      response.on('aborted', () => fail(new FetchError(`Cannot reach ${url.href}: the connection closed early`)));
       let stream: NodeJS.ReadableStream = response;
       if (encoding === 'gzip' || encoding === 'x-gzip') stream = response.pipe(zlib.createGunzip());
       else if (encoding === 'deflate') stream = response.pipe(zlib.createInflate());

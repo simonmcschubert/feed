@@ -42,7 +42,7 @@ def read(db_path):
     db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
-        sources = [{"url": row["url"], "title": row["title"]} for row in db.execute("SELECT url, title FROM sources ORDER BY id")]
+        sources = [{"url": row["url"], "fetchUrl": row["fetch_url"], "title": row["title"]} for row in db.execute("SELECT url, fetch_url, title FROM sources ORDER BY id")]
         templates = {row["id"]: {"name": row["name"], "prompt": row["prompt"]} for row in db.execute("SELECT id, name, prompt FROM templates ORDER BY id")}
         stored = {row["key"]: row["value"] for row in db.execute("SELECT key, value FROM settings")}
     finally:
@@ -98,7 +98,7 @@ def main(argv=None):
     print(f"Sources: {sources['added']} added, {sources['skipped']} already there, {len(sources['failed'])} failed")
     for failed in sources["failed"]:
         print(f"  {failed['url']}: {failed['error']}")
-    print(f"Templates: {templates['added']} added, {templates['skipped']} already there")
+    print(f"Templates: {templates['added']} added, {templates.get('replaced', 0)} built-in ones replaced, {templates['skipped']} already there")
     print(f"Settings: {', '.join(settings['changed']) or 'none'} changed" + (f"; ignored {', '.join(settings['ignored'])}" if settings["ignored"] else ""))
     return 1 if sources["failed"] else 0
 

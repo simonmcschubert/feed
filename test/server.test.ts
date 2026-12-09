@@ -629,28 +629,38 @@ describe('import from omarchy-feed', () => {
   test('adds new sources, templates by name and known settings; again it changes nothing', async () => {
     substack();
     web.pages.set('/', [200, 'text/html', '<html><body>Just a page</body></html>']);
+    web.pages.set('/other/feed', [200, 'application/xml', rss([])]);
     const body = {
-      sources: [{ url: `${web.url}/blog/`, title: 'Example Letter' }, { url: `${web.url}/`, title: 'Gone' }],
+      sources: [
+        { url: `${web.url}/blog/`, title: 'Example Letter' },
+        { url: `${web.url}/`, title: 'Gone' },
+        { url: `${web.url}/moved/`, fetchUrl: `${web.url}/other/feed`, title: 'Moved' },
+      ],
       templates: [{ name: 'Briefing', prompt: 'Changed elsewhere.' }, { name: 'Three bullets', prompt: 'Three bullets, in German.' }],
       settings: { readerStyle: 'book', summaries: true, summaryTemplate: 'Three bullets', channel: 'preview' },
     };
     const first = await feed.api('POST', '/api/import', body);
-    assert.deepEqual(first.sources, { added: 1, skipped: 0, failed: [{ url: `${web.url}/`, error: `No feed found at ${web.url}/` }] });
-    assert.deepEqual(first.templates, { added: 1, skipped: 1 });
+    assert.deepEqual(first.sources, { added: 2, skipped: 0, failed: [{ url: `${web.url}/`, error: `No feed found at ${web.url}/` }] });
+    assert.deepEqual(first.templates, { added: 1, replaced: 1, skipped: 0 });
     assert.deepEqual(first.settings, { changed: ['readerStyle', 'summaries', 'summaryTemplate'], ignored: ['channel'] });
     const state = await feed.api('GET', '/api/state');
     assert.deepEqual(state.items.map((i: { title: string }) => i.title), ['Fifth', 'Fourth', 'Third'], 'as a source added in Settings');
     assert.equal(state.readerStyle, 'book');
     assert.equal(state.summaries.on, true);
     assert.equal(state.templates.find((t: { id: number }) => t.id === state.summaries.template).name, 'Three bullets');
-    assert.equal(state.templates.find((t: { name: string }) => t.name === 'Briefing').prompt, TEMPLATES[0][1], 'a template of the same name stays');
+    assert.equal(state.templates.find((t: { name: string }) => t.name === 'Briefing').prompt, 'Changed elsewhere.', 'an unchanged built-in template takes the imported prompt');
 
     const requests = web.requests.length;
     const second = await feed.api('POST', '/api/import', { sources: body.sources.slice(0, 1), templates: body.templates });
     assert.deepEqual(second.sources, { added: 0, skipped: 1, failed: [] });
-    assert.deepEqual(second.templates, { added: 0, skipped: 2 });
+    assert.deepEqual(second.templates, { added: 0, replaced: 0, skipped: 2 });
     assert.equal(web.requests.length, requests, 'a source already there is not looked up again');
-    assert.equal((await feed.api('GET', '/api/state')).sources.length, 1);
+    assert.equal((await feed.api('GET', '/api/state')).sources.length, 2);
+    const briefing = feed.feed.store.templates().find((t) => t.name === 'Briefing')!;
+    feed.feed.store.changeTemplate(briefing.id, 'Briefing', 'Edited in Feed.');
+    const third = await feed.api('POST', '/api/import', { templates: [{ name: 'Briefing', prompt: TEMPLATES[0][1] }] });
+    assert.deepEqual(third.templates, { added: 0, replaced: 0, skipped: 1 });
+    assert.equal(feed.feed.store.templates().find((t) => t.name === 'Briefing')!.prompt, 'Edited in Feed.', 'a template changed in Feed stays');
     await feed.api('POST', '/api/import', { sources: [{ title: 'no url' }] }, 400);
     await feed.api('POST', '/api/import', { templates: [{ name: '', prompt: 'x' }] }, 400);
   });

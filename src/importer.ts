@@ -5,14 +5,14 @@
 import { FetchError } from './fetch.ts';
 import { resolveSource, type NewSource } from './feeds.ts';
 import { mapLimit } from './limit.ts';
-import { READER_STYLES, type Store } from './store.ts';
+import { READER_STYLES, TEMPLATES, type Store } from './store.ts';
 import { sync, type Syncer } from './sync.ts';
 
 export class ValidationError extends Error {}
 
 export interface ImportResult {
   sources: { added: number; skipped: number; failed: { url: string; error: string }[] };
-  templates: { added: number; skipped: number };
+  templates: { added: number; replaced: number; skipped: number };
   settings: { changed: string[]; ignored: string[] };
 }
 
@@ -30,8 +30,8 @@ export async function importData(store: Store, syncer: Syncer, body: Record<stri
   const sources = body.sources ?? [];
   const templates = body.templates ?? [];
   const settings = body.settings ?? {};
-  if (!Array.isArray(sources) || !sources.every((s) => isObject(s) && typeof s.url === 'string' && s.url.trim())) {
-    throw new ValidationError('sources is a list of {url, title}');
+  if (!Array.isArray(sources) || !sources.every((s) => isObject(s) && typeof s.url === 'string' && s.url.trim() && (s.fetchUrl === undefined || typeof s.fetchUrl === 'string'))) {
+    throw new ValidationError('sources is a list of {url, fetchUrl, title}');
   }
   if (!Array.isArray(templates) || !templates.every(isObject)) throw new ValidationError('templates is a list of {name, prompt}');
   if (!isObject(settings)) throw new ValidationError('settings is an object');
@@ -39,19 +39,24 @@ export async function importData(store: Store, syncer: Syncer, body: Record<stri
 
   const result: ImportResult = {
     sources: { added: 0, skipped: 0, failed: [] },
-    templates: { added: 0, skipped: 0 },
+    templates: { added: 0, replaced: 0, skipped: 0 },
     settings: { changed: [], ignored: [] },
   };
 
-  const names = new Set(store.templates().map((t) => t.name));
+  // A template of the same name stays, unless it is a built-in one nobody
+  // changed in Feed: then it takes the prompt from omarchy-feed.
+  const stock = new Map(TEMPLATES);
   for (const { name, prompt } of fields) {
-    if (names.has(name)) {
+    const there = store.templates().find((t) => t.name === name);
+    if (!there) {
+      store.addTemplate(name, prompt);
+      result.templates.added++;
+    } else if (there.prompt !== prompt && stock.get(name) === there.prompt) {
+      store.changeTemplate(there.id, name, prompt);
+      result.templates.replaced++;
+    } else {
       result.templates.skipped++;
-      continue;
     }
-    store.addTemplate(name, prompt);
-    names.add(name);
-    result.templates.added++;
   }
 
   for (const [key, value] of Object.entries(settings)) {
@@ -70,19 +75,28 @@ export async function importData(store: Store, syncer: Syncer, body: Record<stri
 
   // Sources: those already there by their address are skipped without
   // asking the web; the others are looked up as when added in Settings.
-  const wanted = [...new Map(sources.map((s) => [String((s as { url: string }).url).trim(), s])).keys()];
-  const fresh = wanted.filter((url) => {
-    if (store.sourceAt(url)) {
+  // A source whose page no longer names its feed is looked up by the feed
+  // address omarchy-feed used.
+  const wanted = new Map((sources as { url: string; fetchUrl?: string }[]).map((s) => [s.url.trim(), s.fetchUrl?.trim() || null]));
+  const fresh = [...wanted].filter(([url, fetchUrl]) => {
+    if (store.sourceAt(url) || (fetchUrl && store.sourceAt(fetchUrl))) {
       result.sources.skipped++;
       return false;
     }
     return true;
   });
-  const resolved = await mapLimit(fresh, 4, async (url): Promise<NewSource | null> => {
+  const resolved = await mapLimit(fresh, 4, async ([url, fetchUrl]): Promise<NewSource | null> => {
     try {
       return await resolve(url);
     } catch (error) {
       if (!(error instanceof FetchError)) throw error;
+      if (fetchUrl && fetchUrl !== url) {
+        try {
+          return await resolve(fetchUrl);
+        } catch (again) {
+          if (!(again instanceof FetchError)) throw again;
+        }
+      }
       result.sources.failed.push({ url, error: error.message });
       return null;
     }

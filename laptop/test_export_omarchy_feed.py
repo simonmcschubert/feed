@@ -45,7 +45,7 @@ class FakeFeed(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         FakeFeed.posted.append((self.path, dict(self.headers), json.loads(body)))
         answer = (
-            {"sources": {"added": 1, "skipped": 1, "failed": []}, "templates": {"added": 1, "skipped": 0}, "settings": {"changed": ["readerStyle"], "ignored": []}}
+            {"sources": {"added": 1, "skipped": 1, "failed": []}, "templates": {"added": 1, "replaced": 0, "skipped": 0}, "settings": {"changed": ["readerStyle"], "ignored": []}}
             if FakeFeed.status == 200
             else {"error": "Only the owner can use Feed (Tailscale login)"}
         )
@@ -94,8 +94,8 @@ class ExportTest(unittest.TestCase):
             export.read(self.db),
             {
                 "sources": [
-                    {"url": "https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA", "title": "Theo"},
-                    {"url": "https://www.bensbites.com/", "title": "Ben's Bites"},
+                    {"url": "https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA", "fetchUrl": "https://www.youtube.com/feeds/videos.xml?playlist_id=UULFbRP3c757lWg9M-U7TyEkXA", "title": "Theo"},
+                    {"url": "https://www.bensbites.com/", "fetchUrl": "https://www.bensbites.com/feed", "title": "Ben's Bites"},
                 ],
                 "templates": [{"name": "Briefing", "prompt": "Brief."}, {"name": "Mine", "prompt": "My own."}],
                 "settings": {"readerStyle": "book", "summaries": True, "summaryTemplate": "Mine"},

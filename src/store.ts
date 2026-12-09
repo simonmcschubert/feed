@@ -30,7 +30,7 @@ export const clock = { now: (): number => Math.floor(Date.now() / 1000) };
 const MIGRATIONS = [
   `
 CREATE TABLE sources (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: a stale page must not remove a newer source
   kind TEXT NOT NULL,          -- feed | youtube | sitemap
   platform TEXT,               -- substack | beehiiv | youtube | NULL
   site TEXT NOT NULL,          -- host without www., picks the cleanup rules

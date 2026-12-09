@@ -92,8 +92,11 @@ curl -fsSL https://raw.githubusercontent.com/simonmcschubert/feed/main/laptop/in
 omarchy-feed's `~/.local/state/omarchy-feed/feed.db` without changing it
 and sends its sources, summary templates and settings (reader style,
 whether summaries are on, the default template) to Feed. Feed adds the
-sources it does not have yet, each with its three newest items, and the
-templates whose names it does not know. Running it again changes nothing.
+sources it does not have yet, each with its three newest items (a source
+whose page no longer names its feed is found by the feed address
+omarchy-feed used), and the templates whose names it does not know. A
+built-in template not yet changed in Feed takes the version from
+omarchy-feed. Running it again changes nothing.
 Items, read marks, transcripts and summaries stay behind. With summaries on
 in omarchy-feed, they are then on in Feed too.
 

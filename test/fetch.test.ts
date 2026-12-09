@@ -1,7 +1,10 @@
 // Fetching only from public addresses.
 
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, test } from 'node:test';
+import zlib from 'node:zlib';
 import { FetchError, fetchUrl, isPublicAddress, network } from '../src/fetch.ts';
 import { Web } from './helpers.ts';
 
@@ -84,4 +87,27 @@ test('too large, HTTP errors and redirects', async (t) => {
   await assert.rejects(fetchUrl(`${web.url}/nothing`, 1000), /HTTP 404 from/);
   const moved = await fetchUrl(`${web.url}/moved`, 1000);
   assert.deepEqual([moved.url, moved.body.toString()], [`${web.url}/here`, 'here']);
+});
+
+test('a compressed answer cut off midway fails instead of hanging', async (t) => {
+  const half = zlib.gzipSync(Buffer.alloc(200_000, 'feed ')).subarray(0, 2000);
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Content-Length': '999999' });
+    res.write(half, () => setTimeout(() => res.socket?.destroy(), 50));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  network.allowPrivate = true;
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  const hung = new Promise((resolve) => setTimeout(() => resolve('hung'), 3000).unref());
+  const outcome = await Promise.race([fetchUrl(url, 1_000_000).then(() => 'ok', (error) => error), hung]);
+  assert.ok(outcome instanceof FetchError, String(outcome));
+});
+
+test('a malformed redirect fails as a FetchError', async (t) => {
+  const web = await new Web().listen();
+  t.after(() => web.close());
+  web.pages.set('/bad', [302, 'text/plain', 'http://[oops']);
+  network.allowPrivate = true;
+  await assert.rejects(fetchUrl(`${web.url}/bad`, 1000), FetchError);
 });
