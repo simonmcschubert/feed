@@ -74,21 +74,21 @@ export function linkKey(address: string): string {
 }
 
 const bareHost = (url: URL) => url.hostname.toLowerCase().replace(/^www\./, '');
-const barePath = (url: URL) => url.pathname.replace(/\/+$/, '');
 
 /** The address a page gives for itself (<link rel="canonical">) when it is
- * the same page with other parameters: the same host and path, http(s).
- * A Substack on its own domain drops its share parameters there. null
- * otherwise. */
+ * the same page with other parameters: the same host, port and path (to the
+ * slash, so its relative links mean the same), http(s), and no longer than
+ * a link may be. A Substack on its own domain drops its share parameters
+ * there. null otherwise. */
 export function canonicalUrl(head: HeadInfo, address: string): string | null {
   const link = head.links.find((l) => (l.rel ?? '').toLowerCase().split(/\s+/).includes('canonical') && l.href);
-  if (!link) return null;
+  if (!link || link.href.length > MAX_LINK) return null;
   try {
     const page = new URL(address);
     const url = new URL(link.href, page);
     url.hash = '';
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    return bareHost(url) === bareHost(page) && barePath(url) === barePath(page) ? url.href : null;
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.href.length > MAX_LINK) return null;
+    return bareHost(url) === bareHost(page) && url.port === page.port && url.pathname === page.pathname ? url.href : null;
   } catch {
     return null;
   }
@@ -241,6 +241,15 @@ const PAGE_TYPES = new Set(['text/html', 'application/xhtml+xml']);
 
 // --- adding ------------------------------------------------------------------
 
+function parseCanonical(address: string): Link | null {
+  try {
+    const link = parseLink(address);
+    return link.video ? null : link;
+  } catch {
+    return null;
+  }
+}
+
 /** Adds links, one per address at a time: the same link added twice at
  * once is added once. */
 export class Links {
@@ -333,8 +342,8 @@ export class Links {
     const head = headInfo(html);
     // Kept at the address the page gives for itself, without what it drops.
     const canonical = canonicalUrl(head, page.url);
-    const address = canonical ? parseLink(canonical) : final;
-    if (canonical) {
+    const address = canonical ? parseCanonical(canonical) ?? final : final;
+    if (address !== final) {
       const same = existingItem(this.store, address);
       if (same !== null) return this.existing(same);
     }

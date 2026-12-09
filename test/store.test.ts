@@ -171,7 +171,7 @@ test('a link added again: an article still downloading, a video in the automatic
   assert.ok(asked.asked_at > 0 && asked.template_id === null);
   // Added again while its automatic summary is made: that summary answers the
   // ask; when it fails, the ask stays.
-  store.summaryMade(id, store.nextSummary()!.asked_at as number, 'Explicit.', 'Briefing'); // the ask with template 7
+  store.summaryMade(id, store.nextSummary()!.asked_at as number, 'Explicit.', store.defaultTemplate()!); // the ask with template 7
   const auto = store.addEntries(sourceId, [{ key: 'w', title: 'W', url: 'https://www.youtube.com/watch?v=bbbbbbbbbbb', published: null, kind: 'video', content: null }]);
   assert.equal(auto, 1);
   const other = store.items().find((i) => i.title === 'W')!.id as number;
@@ -189,7 +189,7 @@ test('a link added again: an article still downloading, a video in the automatic
   const again = store.nextSummary()!;
   assert.equal(again.asked_at, null);
   assert.ok(store.askSummaryUnlessAsked(other));
-  store.summaryMade(other, null, 'Automatic.', store.defaultTemplate()!.name);
+  store.summaryMade(other, null, 'Automatic.', store.defaultTemplate()!);
   store.setSummaries(false);
   assert.deepEqual([store.item(other)!.summary_state, store.nextSummary()], ['ready', null]);
   // Not when the default template changed meanwhile: the ask is for the new one.
@@ -199,10 +199,10 @@ test('a link added again: an article still downloading, a video in the automatic
   store.transcriptFetched(late, transcript);
   store.setSummaries(true);
   const started = store.nextSummary()!;
-  const used = store.defaultTemplate()!.name;
+  const used = store.defaultTemplate()!;
   assert.deepEqual([started.id, started.asked_at], [late, null]);
-  const next = store.templates().find((t) => t.name !== used)!;
-  store.setDefaultTemplate(next.id);
+  // Another template, even one with the same name.
+  store.setDefaultTemplate(store.addTemplate(used.name, `${used.prompt}\nShorter.`));
   assert.ok(store.askSummaryUnlessAsked(late));
   store.summaryMade(late, null, 'With the old default.', used);
   assert.equal(store.nextSummary()?.id, late, 'made again with the new default');

@@ -160,6 +160,7 @@ export class Saver {
         this.store.saveStarted(id);
         const file = await this.save(job, claude);
         if (this.closed) return;
+        this.summarizer.wake(); // a summary asked for while it was saved, if Save's did not answer it
         this.error = '';
         this.failedAt.delete(id);
         this.log(`saved item ${id} to knowledge: ${file}`);
@@ -216,7 +217,7 @@ export class Saver {
       summary = await this.claude(claude, claudeArgs(SUMMARY_MODEL, ARTICLE_SYSTEM),
         articlePrompt({ title: job.title, source: job.source, published: job.published, text }, preset));
       template = preset.name;
-      this.store.articleSummarySaved(job.id, summary, template);
+      this.store.articleSummarySaved(job.id, summary, preset);
     }
 
     const dir = await this.clone();

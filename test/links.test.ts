@@ -54,10 +54,12 @@ describe('addresses', () => {
     assert.notEqual(linkKey('https://example.com/lookup?si=1'), linkKey('https://example.com/lookup?si=2'));
     // A page's canonical address counts when it is the same page: same host and path.
     const head = (href: string) => ({ title: '', meta: {}, links: [{ rel: 'canonical', href }] });
-    assert.equal(canonicalUrl(head('https://letter.com/p/post'), 'https://www.letter.com/p/post/?r=2bjtip&s=w'), 'https://letter.com/p/post');
+    assert.equal(canonicalUrl(head('https://letter.com/p/post'), 'https://www.letter.com/p/post?r=2bjtip&s=w'), 'https://letter.com/p/post');
     assert.equal(canonicalUrl(head('/p/post?id=2#x'), 'https://letter.com/p/post?id=2&ref=x'), 'https://letter.com/p/post?id=2');
     for (const [href, page] of [['https://letter.com/', 'https://letter.com/p/post'], ['https://other.com/p/post', 'https://letter.com/p/post'],
-      ['javascript:alert(1)', 'https://letter.com/p/post'], ['http://[bad', 'https://letter.com/p/post']]) {
+      ['javascript:alert(1)', 'https://letter.com/p/post'], ['http://[bad', 'https://letter.com/p/post'],
+      ['http://letter.com:8081/p/post', 'http://letter.com:8080/p/post?r=1'], ['https://letter.com/edition', 'https://letter.com/edition/?r=1'],
+      [`https://letter.com/p/post?${'a'.repeat(4000)}`, 'https://letter.com/p/post?r=1']]) {
       assert.equal(canonicalUrl(head(href), page), null, href);
     }
     for (const refused of ['', '   ', 'ftp://example.com/file', 'javascript:alert(1)', 'mailto:someone@example.com', 'file:///etc/passwd',
@@ -289,6 +291,15 @@ describe('adding links', () => {
     assert.deepEqual(await add(`${web.url}/p/other?r=2`), { id: first.id, existing: true, kind: 'article', title: 'A Substack post' });
   });
 
+  test("a canonical address that is not the same page, or too long: the page is kept at its own address", async () => {
+    web.pages.set('/edition/', [200, 'text/html', ARTICLE.replace('<head>', '<head><link rel="canonical" href="/edition">')]);
+    const slash = await add(`${web.url}/edition/`);
+    assert.equal((await item(slash.id)).url, `${web.url}/edition/`);
+    web.pages.set('/long', [200, 'text/html', ARTICLE.replace('<head>', `<head><link rel="canonical" href="/long?${'a'.repeat(4100)}">`)]);
+    const long = await add(`${web.url}/long`);
+    assert.deepEqual([long.existing, (await item(long.id)).url], [false, `${web.url}/long`]);
+  });
+
   test('a feed taken for a Substack because it mentions one: its editions that differ in s stay apart', async () => {
     substack(); // its page mentions substackcdn.com, so it is followed as a Substack
     const feedXml = rss([['Edition 1', 'x', 'Fri, 13 Nov 2026 10:00:00 GMT', LONG], ['Post 1', 'y', 'Thu, 12 Nov 2026 10:00:00 GMT', LONG]])
@@ -315,7 +326,7 @@ describe('adding links', () => {
     assert.equal((await add(post.url)).id, post.id);
     assert.equal((await add(other.url)).id, other.id);
     assert.deepEqual([store.nextSummary(), store.waitingSummaries()], [null, 0], 'Save makes them');
-    store.articleSummarySaved(post.id, 'Made by Save.', store.defaultTemplate()!.name);
+    store.articleSummarySaved(post.id, 'Made by Save.', store.defaultTemplate()!);
     assert.deepEqual(store.query('SELECT item_id FROM article_asks ORDER BY item_id').map((r) => r.item_id), [other.id], 'answered');
     store.saveFailed(other.id, 'Claude failed', true); // before it had a summary; the saver then wakes the summarizer
     feed.feed.summarizer.wake();

@@ -224,7 +224,7 @@ export class Summarizer {
         this.working = null;
       }
       if (this.closed) return;
-      if (job.kind === 'video') this.store.summaryMade(job.id, job.asked_at, summary, template.name);
+      if (job.kind === 'video') this.store.summaryMade(job.id, job.asked_at, summary, template);
       else this.store.articleSummaryAnswered(job.id, job.asked_at, summary, template.name);
       this.error = '';
       this.log(`summarized item ${job.id} with ${template.name}`);

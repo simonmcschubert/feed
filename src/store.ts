@@ -724,8 +724,9 @@ export class Store {
    * itself, null). An ask that came while it was made stays, but one for the
    * default template while one was made by itself with the template that is
    * still the default. */
-  summaryMade(id: number, askedAt: number | null, summary: string, templateName: string): void {
-    const isDefault = this.defaultTemplate()?.name === templateName ? 1 : 0;
+  summaryMade(id: number, askedAt: number | null, summary: string, template: Template): void {
+    const templateName = template.name;
+    const isDefault = this.isDefault(template) ? 1 : 0;
     const answered = '(asked_at IS :asked OR (:asked IS NULL AND template_id IS NULL AND :isDefault))';
     this.run(
       'UPDATE videos SET summary = :summary, summary_template = :template, summary_error = NULL, tries = 0,' +
@@ -924,11 +925,18 @@ export class Store {
    * template that came while Save made it is answered, when Save used the
    * template that is still the default. (An ask waits while its article is
    * being saved, and runs when the save fails before it has a summary.) */
-  articleSummarySaved(id: number, summary: string, template: string): void {
+  articleSummarySaved(id: number, summary: string, template: Template): void {
     this.transaction(() => {
-      this.articleSummaryMade(id, summary, template);
-      if (this.defaultTemplate()?.name === template) this.run('DELETE FROM article_asks WHERE item_id = ? AND template_id IS NULL', [id]);
+      this.articleSummaryMade(id, summary, template.name);
+      if (this.isDefault(template)) this.run('DELETE FROM article_asks WHERE item_id = ? AND template_id IS NULL', [id]);
     });
+  }
+
+  /** Whether a template a summary was made with is still the default, as it
+   * was then (the same one, with the same prompt). */
+  isDefault(template: Template): boolean {
+    const preset = this.defaultTemplate();
+    return preset !== null && preset.id === template.id && preset.prompt === template.prompt;
   }
 
 
