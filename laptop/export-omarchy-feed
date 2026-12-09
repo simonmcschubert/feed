@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""export-omarchy-feed: copies omarchy-feed's sources, summary templates and
+settings to Feed on minis-1.
+
+Usage: export-omarchy-feed [FEED_URL] [--db PATH] [--dry-run]
+
+Reads ~/.local/state/omarchy-feed/feed.db without changing it and posts
+{sources, templates, settings} to FEED_URL's api/import. Feed adds the
+sources it does not have yet, each with its newest items, and the templates
+whose names it does not know, and takes the reader style, whether summaries
+are on and the default template. Running it again changes nothing. Items,
+read marks, transcripts and summaries stay behind.
+
+Python standard library only (3.11 or newer).
+"""
+
+import argparse
+import json
+import sqlite3
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_URL = "https://minis-1.taildb80ab.ts.net:8443/"
+DEFAULT_DB = Path.home() / ".local/state/omarchy-feed/feed.db"
+TIMEOUT = 600  # each new source is looked up and synced before the answer
+
+
+def feed_url(value):
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise argparse.ArgumentTypeError(f"not a web address: {value}")
+    return value if value.endswith("/") else value + "/"
+
+
+def read(db_path):
+    """What there is to copy, from omarchy-feed's database, opened read-only."""
+    if not db_path.is_file():
+        raise SystemExit(f"export-omarchy-feed: no omarchy-feed database at {db_path}")
+    db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    try:
+        sources = [{"url": row["url"], "title": row["title"]} for row in db.execute("SELECT url, title FROM sources ORDER BY id")]
+        templates = {row["id"]: {"name": row["name"], "prompt": row["prompt"]} for row in db.execute("SELECT id, name, prompt FROM templates ORDER BY id")}
+        stored = {row["key"]: row["value"] for row in db.execute("SELECT key, value FROM settings")}
+    finally:
+        db.close()
+    settings = {}
+    if stored.get("reader_style"):
+        settings["readerStyle"] = stored["reader_style"]
+    if stored.get("summaries") in ("on", "off"):
+        settings["summaries"] = stored["summaries"] == "on"
+    chosen = stored.get("summary_template", "")
+    if chosen.isdigit() and int(chosen) in templates:
+        settings["summaryTemplate"] = templates[int(chosen)]["name"]
+    return {"sources": sources, "templates": list(templates.values()), "settings": settings}
+
+
+def post(url, data):
+    origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(url))
+    request = urllib.request.Request(
+        urllib.parse.urljoin(url, "api/import"),
+        data=json.dumps(data).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "Origin": origin},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        with error:
+            try:
+                message = json.load(error).get("error", "")
+            except (ValueError, AttributeError):
+                message = ""
+        raise SystemExit(f"export-omarchy-feed: Feed answered {error.code} {message}".rstrip())
+    except (urllib.error.URLError, OSError) as error:
+        raise SystemExit(f"export-omarchy-feed: cannot reach Feed at {url}: {error}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="export-omarchy-feed", description="Copies omarchy-feed's sources, templates and settings to Feed.")
+    parser.add_argument("url", nargs="?", type=feed_url, default=DEFAULT_URL, help=f"Feed's address (default: {DEFAULT_URL})")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help=f"omarchy-feed's database (default: {DEFAULT_DB})")
+    parser.add_argument("--dry-run", action="store_true", help="print what would be sent, send nothing")
+    args = parser.parse_args(argv)
+
+    data = read(args.db)
+    print(f"From {args.db}: {len(data['sources'])} sources, {len(data['templates'])} templates, settings {', '.join(data['settings']) or 'none'}")
+    if args.dry_run:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"Sending to {args.url}api/import (new sources are synced first, which can take a minute)")
+    result = post(args.url, data)
+    sources, templates, settings = result["sources"], result["templates"], result["settings"]
+    print(f"Sources: {sources['added']} added, {sources['skipped']} already there, {len(sources['failed'])} failed")
+    for failed in sources["failed"]:
+        print(f"  {failed['url']}: {failed['error']}")
+    print(f"Templates: {templates['added']} added, {templates['skipped']} already there")
+    print(f"Settings: {', '.join(settings['changed']) or 'none'} changed" + (f"; ignored {', '.join(settings['ignored'])}" if settings["ignored"] else ""))
+    return 1 if sources["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
