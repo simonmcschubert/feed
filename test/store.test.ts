@@ -106,6 +106,16 @@ test('the captions and paragraphs of a transcript', () => {
   assert.equal(captionTrack(dubbed([arAsr, deAsr, asr])), asr);
   const enGb = { languageCode: 'en-GB' }; // written captions win over auto-generated ones
   assert.equal(captionTrack(dubbed([arAsr, asr, enGb])), enGb);
+  // The audio's own language wins over the caption track the player names.
+  const ar = { languageCode: 'ar' };
+  const english = (tracks: object[], audioTrackId = 'en.4') => ({
+    captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks, audioTracks: [{ audioTrackId, defaultCaptionTrackIndex: 0 }], defaultAudioTrackIndex: 0 } },
+  });
+  assert.equal(captionTrack(english([ar, asr, en])), en);
+  assert.equal(captionTrack(english([ar, de])), ar, 'none in its language: the one the player names');
+  const enUs = { languageCode: 'en-US' };
+  assert.equal(captionTrack(english([en, enUs], 'en-US.4')), enUs, 'the same tag first');
+  assert.equal(captionTrack(english([{ languageCode: 'en-US', kind: 'asr' }, en], 'en-US.4')), en, 'written first');
   assert.equal(captionTrack({ playabilityStatus: { status: 'OK' } }), null);
   assert.equal(captionTrack(answer([])), null);
   // Without full stops, a paragraph ends after twice PARAGRAPH_SECONDS.
@@ -115,6 +125,21 @@ test('the captions and paragraphs of a transcript', () => {
   assert.equal(videoId('https://youtu.be/abcdefghijk'), 'abcdefghijk');
   assert.equal(videoId('https://www.youtube.com/@channel'), null);
   assert.deepEqual([clockTime(245), clockTime(3750), clockTime(7)], ['4:05', '1:02:30', '0:07']);
+});
+
+test('an added article has its summary asked for with it, made once it is cleaned up, also after a restart', () => {
+  const id = store.addLink({ key: 'example.com/added', kind: 'article', title: 'Added', url: 'https://example.com/added', published: null,
+    source_name: 'Example', site: 'example.com', platform: null, raw: '<p>Page</p>' });
+  assert.equal(store.item(id)!.summary_state, 'waiting');
+  assert.equal(store.nextSummary(), null, 'not before it is cleaned up');
+  assert.equal(store.waitingSummaries(), 0);
+  const dir = store.dir;
+  store.close();
+  store = new Store(dir); // a restart while its images were downloaded; the next sync cleans it up
+  const [pending] = store.pending(id);
+  assert.equal(pending.id, id);
+  assert.ok(store.saveArticle(id, '<p>Clean</p>', {}, new Map()));
+  assert.deepEqual([store.nextSummary()?.id, store.nextSummary()?.kind], [id, 'article']);
 });
 
 test('images are checked to be pictures', () => {

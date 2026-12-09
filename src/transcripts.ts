@@ -57,30 +57,34 @@ export function clockTime(seconds: number): string {
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The captions to read, from YouTube's answer about a video: those its
- * player picks for the video's own audio; else, for a video YouTube dubbed
- * into other languages (each dub with its own auto-generated captions),
- * those in the language of its own audio; else the auto-generated ones,
- * else the first. null for a video without captions. */
+/** The captions to read, from YouTube's answer about a video: those in the
+ * language of its own audio when its player says that language (a video
+ * YouTube dubbed into other languages, each dub with its own auto-generated
+ * captions): written before auto-generated, the same tag ("en-US") before
+ * another of the language; else those its player picks for its audio; else
+ * the auto-generated ones, else the first. null for a video without captions. */
 export function captionTrack(player: unknown): Json | null {
   const captions = isObject(player) && isObject(player.captions) ? player.captions.playerCaptionsTracklistRenderer : null;
   if (!isObject(captions)) return null;
-  const tracks = captions.captionTracks;
-  if (!Array.isArray(tracks) || !tracks.length) return null;
-  const audioTracks = captions.audioTracks;
-  if (Array.isArray(audioTracks)) {
-    const audio = audioTracks[typeof captions.defaultAudioTrackIndex === 'number' ? captions.defaultAudioTrackIndex : 0];
-    if (isObject(audio) && typeof audio.defaultCaptionTrackIndex === 'number') {
-      const picked = tracks[audio.defaultCaptionTrackIndex];
-      if (picked !== undefined) return picked as Json;
-    }
-    // The default audio track is the video's own, named by its language
-    // ("en-US.4"); a dub's is not the default.
-    const language = isObject(audio) && typeof audio.audioTrackId === 'string' ? baseLanguage(audio.audioTrackId.split('.')[0]) : '';
-    const own = language ? tracks.filter((t) => isObject(t) && baseLanguage(String(t.languageCode ?? '')) === language) : [];
-    if (own.length) return (own.find((t) => t.kind !== 'asr') ?? own[0]) as Json;
+  const all: unknown[] = Array.isArray(captions.captionTracks) ? captions.captionTracks : [];
+  const tracks = all.filter(isObject);
+  if (!tracks.length) return null;
+  const audioTracks = Array.isArray(captions.audioTracks) ? captions.audioTracks : [];
+  const audio = audioTracks[typeof captions.defaultAudioTrackIndex === 'number' ? captions.defaultAudioTrackIndex : 0];
+  // The default audio track is the video's own, named by its language
+  // ("en-US.4"); a dub's is not the default.
+  const tag = isObject(audio) && typeof audio.audioTrackId === 'string' ? audio.audioTrackId.split('.')[0].toLowerCase() : '';
+  if (tag) {
+    const code = (t: Json) => String(t.languageCode ?? '').toLowerCase();
+    const own = tracks.filter((t) => baseLanguage(code(t)) === baseLanguage(tag));
+    const rank = (t: Json) => (t.kind === 'asr' ? 2 : 0) + (code(t) === tag ? 0 : 1);
+    if (own.length) return own.reduce((best, t) => (rank(t) < rank(best) ? t : best));
   }
-  return (tracks.find((t) => isObject(t) && t.kind === 'asr') ?? tracks[0]) as Json;
+  if (isObject(audio) && typeof audio.defaultCaptionTrackIndex === 'number') {
+    const picked = all[audio.defaultCaptionTrackIndex];
+    if (isObject(picked)) return picked;
+  }
+  return tracks.find((t) => t.kind === 'asr') ?? tracks[0];
 }
 
 const baseLanguage = (code: string) => code.split('-')[0].toLowerCase();

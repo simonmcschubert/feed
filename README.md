@@ -192,14 +192,17 @@ opens it in the reader.
   site's name, else its address.
 
 Claude then summarizes the link with the default template, before any other
-summary, and also when summaries are off in Settings. Each summary counts
+summary, and also when summaries are off in Settings. A link already in Feed
+without a summary gets one the same way; a video in it without captions has
+its captions fetched again, and is summarized once they come. Each summary counts
 toward the limits of the Claude subscription, as all summaries do (see
 [Videos](#videos-transcripts-and-summaries)).
 
 A link already in Feed, from a source or added before, is not added again:
 Feed selects the item that has it. Two YouTube links are the same when they
 name the same video; two article links when they match without `www.`, the
-part after `#` and tracking parameters (`utm_…`, `fbclid` and the like).
+part after `#` and tracking parameters (`utm_…`, `fbclid` and the like;
+on Substack also its share parameters `r` and `s`).
 Nothing is added for a page that cannot be reached, is not a web page, has
 no article text, or is on a local or private address.
 
@@ -252,10 +255,11 @@ kept.
 ### Videos: transcripts and summaries
 
 During a sync, Feed fetches the transcript of each new video from its
-captions on YouTube: those YouTube's player picks for the video's own
-language, else the auto-generated ones. For a video YouTube dubbed into other
-languages, each dub has its own auto-generated captions; Feed takes those in
-the language of the video's own audio. It asks YouTube the way its Android
+captions on YouTube: those in the language of the video's own audio when
+YouTube says which it is (written ones before auto-generated ones), else
+those YouTube's player picks for it, else the auto-generated ones. A video
+YouTube dubbed into other languages has auto-generated captions for each
+dub, so the audio's language decides. It asks YouTube the way its Android
 app does, as the web player's captions now need a token. Captions can come
 hours after an upload, so a video without them is tried again at each sync
 for two days. A video with no captions at all (some music, for example) has

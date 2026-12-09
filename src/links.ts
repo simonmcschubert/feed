@@ -27,8 +27,11 @@ export interface Added {
   existing: boolean; // the item was there already, in any source
 }
 
-// Parameters that say where a link was shared from, not what it shows.
-const TRACKING = /^(utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|ref|ref_src|ref_url|source|si|r|s|triedredirect)$/i;
+// Parameters that say where a link was shared from, not what it shows. Names
+// that some sites use for content (ref, source, r, s) only on platforms known
+// to use them for sharing.
+const TRACKING = /^(utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|_bhlid|ref_src|ref_url|si|triedredirect)$/i;
+const PLATFORM_TRACKING: Record<string, RegExp> = { substack: /^(r|s|showwelcome)$/i };
 // Schemes that are no web address, typed without //.
 const NOT_WEB = /^(mailto|javascript|data|file|tel|sms|about|blob|vbscript):/i;
 
@@ -56,12 +59,15 @@ export function parseLink(input: string): Link {
 }
 
 /** An article's address as links are compared: without scheme, www.,
- * trailing slash, #fragment and tracking parameters, the rest sorted. */
-export function linkKey(address: string): string {
+ * trailing slash, #fragment and tracking parameters (with those of its
+ * platform; a *.substack.com address is on Substack), the rest sorted by name,
+ * repeated ones in their order. */
+export function linkKey(address: string, platform: string | null = null): string {
   const url = new URL(address);
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
-  const params = [...url.searchParams].filter(([name]) => !TRACKING.test(name))
-    .sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0));
+  const own = PLATFORM_TRACKING[platform ?? (host.endsWith('.substack.com') ? 'substack' : '')];
+  const params = [...url.searchParams].filter(([name]) => !TRACKING.test(name) && !own?.test(name))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); // stable: repeated names keep their order
   const query = new URLSearchParams(params).toString();
   const path = url.pathname.replace(/\/+$/, '');
   return `${host}${url.port ? `:${url.port}` : ''}${path}${query ? `?${query}` : ''}`;
@@ -70,12 +76,15 @@ export function linkKey(address: string): string {
 const URL_IN_TEXT = /https?:\/\/[^\s<>"'`]+/gi;
 const CLOSING: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
-/** The first http(s) address in what was shared: in `url`, else in `text`
- * (Android puts it there, often after the title). Punctuation that ends a
- * sentence is not part of it; a closing bracket only when it closes one in
- * the address. null when there is none. */
-export function sharedUrl(...values: (string | null | undefined)[]): string | null {
-  for (const value of values) {
+/** The http(s) address shared: `url` as it is when it is one, else the
+ * first address in `url` or `text` (Android puts it there, often after the
+ * title). In text, punctuation that ends a sentence is not part of it; a
+ * closing bracket only when it closes one in the address. null when there
+ * is none. */
+export function sharedUrl(url: string | null | undefined, text?: string | null): string | null {
+  const whole = webAddress((url ?? '').trim());
+  if (whole) return whole;
+  for (const value of [url, text]) {
     for (const [match] of (value ?? '').matchAll(URL_IN_TEXT)) {
       let found = match;
       for (;;) {
@@ -84,15 +93,21 @@ export function sharedUrl(...values: (string | null | undefined)[]): string | nu
         else if (CLOSING[last] && found.split(CLOSING[last]).length < found.split(last).length) found = found.slice(0, -1);
         else break;
       }
-      try {
-        const url = new URL(found);
-        if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname) return url.href;
-      } catch {
-        // not an address after all
-      }
+      const address = webAddress(found);
+      if (address) return address;
     }
   }
   return null;
+}
+
+function webAddress(value: string): string | null {
+  if (!/^https?:\/\/\S+$/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname ? url.href : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The item already in Feed, in any source, with the same address. */
@@ -101,7 +116,7 @@ export function existingItem(store: Store, link: Link): number | null {
   const host = new URL(link.url).hostname.toLowerCase().replace(/^www\./, '');
   return store.itemsAt('article', host).find((item) => {
     try {
-      return linkKey(item.url) === link.key;
+      return linkKey(item.url, item.platform) === link.key;
     } catch {
       return false;
     }
@@ -235,14 +250,33 @@ export class Links {
   }
 
   /** An item that was there: asked for again, it gets a summary when it
-   * has none. */
-  private existing(id: number): Added {
+   * has none. A video without captions is asked for when they come, and
+   * they are fetched again now. */
+  private async existing(id: number): Promise<Added> {
     const item = this.store.item(id);
     if (item && !item.summary && item.summary_state !== 'waiting') {
-      const asked = item.kind === 'video' ? this.store.askSummary(id, null) : this.store.askArticleSummary(id, null);
-      if (asked) this.summarizer.wake();
+      if (item.kind === 'video' && !item.transcript) {
+        this.store.askSummaryWithCaptions(id);
+        await this.fetchTranscript(id, item.url as string);
+      } else if (item.kind === 'video') {
+        this.store.askSummary(id, null);
+      } else {
+        this.store.askArticleSummary(id, null);
+      }
+      this.summarizer.wake();
     }
     return { id, existing: true };
+  }
+
+  /** As a sync fetches it; without captions, the syncs of the next two days
+   * try again. With its transcript, a summary asked for is made. */
+  private async fetchTranscript(id: number, url: string): Promise<void> {
+    try {
+      this.store.transcriptFetched(id, await steps.fetchTranscript(url));
+    } catch (error) {
+      if (!(error instanceof FetchError)) throw error;
+      this.store.transcriptFailed(id, error.message);
+    }
   }
 
   private async addVideo(link: Link): Promise<Added> {
@@ -253,14 +287,7 @@ export class Links {
       key: link.key, kind: 'video', title: info.title, url: link.url, published: info.published,
       source_name: info.channel, site: 'youtube.com', platform: 'youtube', raw: null,
     });
-    // As a sync fetches it; without captions, the syncs of the next two
-    // days try again. With its transcript, its summary is asked for.
-    try {
-      this.store.transcriptFetched(id, await steps.fetchTranscript(link.url));
-    } catch (error) {
-      if (!(error instanceof FetchError)) throw error;
-      this.store.transcriptFailed(id, error.message);
-    }
+    await this.fetchTranscript(id, link.url);
     this.summarizer.wake();
     this.log(`link: added video ${id} (${link.url})`);
     return { id, existing: false };
@@ -273,15 +300,19 @@ export class Links {
       const found = existingItem(this.store, final);
       return found !== null ? this.existing(found) : this.addVideo(final);
     }
-    const found = existingItem(this.store, final);
-    if (found !== null) return this.existing(found);
     const type = page.contentType.split(';')[0].trim().toLowerCase();
+    const html = !type || PAGE_TYPES.has(type) ? decodeHtml(page.body, page.contentType) : '';
+    const platform = platformOf(html);
+    // Compared without its platform's tracking parameters, too.
+    const found = existingItem(this.store, { ...final, key: linkKey(final.url, platform) });
+    if (found !== null) return this.existing(found);
     if (type && !PAGE_TYPES.has(type)) throw new FetchError(`Not a web page (${type}): ${page.url}`);
-    const html = decodeHtml(page.body, page.contentType);
     const head = headInfo(html);
+    // Its summary is asked for with it; made once it is cleaned up, here or,
+    // after a restart, by the next sync.
     const id = this.store.addLink({
-      key: final.key, kind: 'article', title: pageTitle(head) || page.url, url: page.url, published: articleDate(head, html),
-      source_name: cleanText(head.meta['og:site_name']) || siteOf(page.url), site: siteOf(page.url), platform: platformOf(html), raw: html,
+      key: linkKey(final.url, platform), kind: 'article', title: pageTitle(head) || page.url, url: page.url, published: articleDate(head, html),
+      source_name: cleanText(head.meta['og:site_name']) || siteOf(page.url), site: siteOf(page.url), platform, raw: html,
     });
     // Cleaned up and saved with its images, as a sync does it.
     const [pending] = this.store.pending(id);
@@ -291,7 +322,6 @@ export class Links {
       this.store.removeItem(id);
       throw new FetchError(`${(item?.error as string | null) || 'The article could not be saved'}: ${page.url}`);
     }
-    this.store.askArticleSummary(id, null);
     this.summarizer.wake();
     this.log(`link: added article ${id} (${page.url})`);
     return { id, existing: false };

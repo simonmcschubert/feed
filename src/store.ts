@@ -706,6 +706,16 @@ export class Store {
     ).changes > 0;
   }
 
+  /** Asks for a video's summary (the default template) once it has its
+   * transcript: a link added again before YouTube had captions for it. */
+  askSummaryWithCaptions(id: number): boolean {
+    return this.run(
+      "INSERT INTO videos (item_id, asked_at) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
+        ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = NULL, tries = 0, summary_error = NULL',
+      [askStamp(), id],
+    ).changes > 0;
+  }
+
   /** Saves a summary made for an ask from the reader at `askedAt` (or by
    * itself, null). An ask that came while it was made stays. */
   summaryMade(id: number, askedAt: number | null, summary: string, templateName: string): void {
@@ -905,13 +915,18 @@ export class Store {
 
   /** The items shown of a kind whose address contains `part` (any case):
    * links.ts picks those with the same address. */
-  itemsAt(kind: string, part: string): { id: number; url: string }[] {
-    return this.query("SELECT id, url FROM items WHERE kind = ? AND state != 'seen' AND instr(lower(url), ?) > 0 ORDER BY id", [kind, part.toLowerCase()]);
+  itemsAt(kind: string, part: string): { id: number; url: string; platform: string | null }[] {
+    return this.query(
+      'SELECT i.id, i.url, COALESCE(i.platform, s.platform) AS platform FROM items i JOIN sources s ON s.id = i.source_id' +
+        " WHERE i.kind = ? AND i.state != 'seen' AND instr(lower(i.url), ?) > 0 ORDER BY i.id",
+      [kind, part.toLowerCase()],
+    );
   }
 
   /** Adds a link to Added, a video waiting for its transcript or an
-   * article waiting for cleanup; returns its id. With Auto-save on for
-   * Added, it is saved once it has its summary. */
+   * article waiting for cleanup, its summary asked for (made once it is
+   * cleaned up); returns its id. With Auto-save on for Added, it is saved
+   * once it has its summary. */
   addLink(link: NewLink): number {
     return this.transaction(() => {
       const source = this.addedSource();
@@ -923,6 +938,7 @@ export class Store {
         [source.id, link.key, link.kind, link.kind === 'video' ? 'video' : 'clean', link.title || link.url, link.url, link.published,
           clock.now(), link.kind === 'video' ? null : link.raw, link.kind === 'video' ? null : 1, link.source_name, link.site, link.platform],
       );
+      if (link.kind === 'article') this.run('INSERT INTO article_asks (item_id, asked_at) VALUES (?, ?)', [id, askStamp()]);
       if (source.auto_save === 1) this.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'waiting', 1, ?)", [id, clock.now()]);
       return id;
     });

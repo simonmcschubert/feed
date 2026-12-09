@@ -37,12 +37,19 @@ describe('addresses', () => {
     assert.deepEqual(parseLink('example.com/post#comments'), { url: 'https://example.com/post', video: null, key: 'example.com/post' });
     assert.equal(parseLink('http://example.com:8080/a?b=1').url, 'http://example.com:8080/a?b=1');
     const key = linkKey('https://example.com/p/post?id=2');
-    for (const same of ['https://www.example.com/p/post/?id=2&utm_source=substack&utm_medium=email&r=2bjtip',
+    for (const same of ['https://www.example.com/p/post/?id=2&utm_source=substack&utm_medium=email&_bhlid=1',
       'http://EXAMPLE.com/p/post?triedRedirect=true&id=2', 'https://example.com/p/post?fbclid=x&id=2#footnote-1']) {
       assert.equal(parseLink(same).key, key, same);
     }
     assert.notEqual(linkKey('https://example.com/p/post?id=3'), key);
     assert.notEqual(linkKey('https://example.com/p/Post?id=2'), key);
+    // Names some sites use for content stay, but for Substack's shares.
+    for (const [a, b] of [['source=first', 'source=second'], ['ref=a', 'ref=b'], ['r=1', 'r=2'], ['s=x', 's=y'], ['tag=b&tag=a', 'tag=a&tag=b']]) {
+      assert.notEqual(linkKey(`https://example.com/post?${a}`), linkKey(`https://example.com/post?${b}`), `${a} ${b}`);
+    }
+    assert.equal(linkKey('https://example.com/post?b=1&tag=b&a=2&tag=a'), 'example.com/post?a=2&b=1&tag=b&tag=a');
+    assert.equal(parseLink('https://letter.substack.com/p/post?r=2bjtip&s=w&utm_medium=ios').key, 'letter.substack.com/p/post');
+    assert.equal(linkKey('https://www.letter.com/p/post?r=2bjtip&showWelcome=true', 'substack'), 'letter.com/p/post');
     for (const refused of ['', '   ', 'ftp://example.com/file', 'javascript:alert(1)', 'mailto:someone@example.com', 'file:///etc/passwd',
       'data:text/html,<p>hi</p>', 'https://', 'not a link at all', `https://example.com/${'a'.repeat(5000)}`]) {
       assert.throws(() => parseLink(refused), ValidationError, refused);
@@ -55,9 +62,13 @@ describe('addresses', () => {
     assert.equal(sharedUrl('', 'An article: "https://example.com/a?x=1", read it!'), 'https://example.com/a?x=1');
     assert.equal(sharedUrl(null, '(see https://en.wikipedia.org/wiki/Feed_(software)).'), 'https://en.wikipedia.org/wiki/Feed_(software)');
     assert.equal(sharedUrl(null, 'ftp://example.com/x and then HTTPS://Example.com/b'), 'https://example.com/b');
-    for (const nothing of [[], [undefined, 'Just a title'], ['example.com/no-scheme', 'title only'], ['', 'https:// broken']]) {
+    for (const nothing of [[undefined], [undefined, 'Just a title'], ['example.com/no-scheme', 'title only'], ['', 'https:// broken']] as [string | undefined, string?][]) {
       assert.equal(sharedUrl(...nothing), null, JSON.stringify(nothing));
     }
+    // An address shared as url is taken as it is; only text loses the punctuation around it.
+    assert.equal(sharedUrl(' https://example.com/Chapter! ', 'Chapter! https://example.com/other'), 'https://example.com/Chapter!');
+    assert.equal(sharedUrl('https://example.com/a.', undefined), 'https://example.com/a.');
+    assert.equal(sharedUrl('Read https://example.com/b.', undefined), 'https://example.com/b');
   });
 
   test("a video's watch page: date, title and channel", () => {
@@ -243,12 +254,27 @@ describe('adding links', () => {
     }
     web.pages.set('/posts/one', [200, 'text/html', ARTICLE]);
     const article = await add(`${web.url}/posts/one`);
-    for (const again of [`${web.url}/posts/one/?utm_campaign=post&r=abc`, `${web.url}/posts/one#comments`]) {
+    for (const again of [`${web.url}/posts/one/?utm_campaign=post&fbclid=abc`, `${web.url}/posts/one#comments`]) {
       assert.deepEqual([(await add(again)).id, (await add(again)).existing], [article.id, true], again);
     }
+    // On Substack, also with its share parameters: known once the page is fetched.
+    web.pages.set('/p/shared', [200, 'text/html', SUBSTACK]);
+    web.pages.set('/p/shared?r=2bjtip&utm_medium=ios', [200, 'text/html', SUBSTACK]);
+    const post = await add(`${web.url}/p/shared`);
+    assert.deepEqual(await add(`${web.url}/p/shared?r=2bjtip&utm_medium=ios`), { id: post.id, existing: true, kind: 'article', title: 'A Substack post' });
     await feed.summarized();
-    assert.equal((await feed.items()).length, 2);
-    assert.equal(calls().length, 2, 'one summary each');
+    assert.equal((await feed.items()).length, 3);
+    assert.equal(calls().length, 3, 'one summary each');
+  });
+
+  test('two pages that differ in a parameter some sites use for content are two items', async () => {
+    web.pages.set('/post?source=first', [200, 'text/html', ARTICLE]);
+    web.pages.set('/post?source=second', [200, 'text/html', ARTICLE.replace('Second paragraph.', 'Another paragraph.')]);
+    const first = await add(`${web.url}/post?source=first`);
+    const second = await add(`${web.url}/post?source=second`);
+    assert.deepEqual([first.existing, second.existing], [false, false]);
+    assert.notEqual(first.id, second.id);
+    assert.match((await item(second.id)).content, /Another paragraph/);
   });
 
   test('a video already in a followed channel: that item, now with a summary', async () => {
@@ -264,6 +290,38 @@ describe('adding links', () => {
     await feed.summarized();
     assert.equal((await item(channelVideo.id)).summary, 'A summary, from [0:12] on.');
     assert.equal((await feed.items()).length, 1);
+  });
+
+  test('a video in a followed channel that had no captions: added, its captions are fetched again, and it is summarized', async () => {
+    video({ captions: false });
+    web.pages.set('/videos.xml', [200, 'application/atom+xml', VIDEO_FEED]);
+    feed.feed.store.addSource({ kind: 'youtube', platform: 'youtube', site: 'youtube.com', title: 'Some Channel', url: 'https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA', fetch_url: `${web.url}/videos.xml` });
+    await feed.api('POST', '/api/sync');
+    const [channelVideo] = await feed.items();
+    assert.equal((await item(channelVideo.id)).transcript_error, 'No captions (yet)');
+    video();
+    const added = await add(`https://youtu.be/${ID}`);
+    assert.deepEqual([added.id, added.existing], [channelVideo.id, true]);
+    await feed.summarized();
+    const v = await item(channelVideo.id);
+    assert.deepEqual([v.transcript_error, v.summary], [null, 'A summary, from [0:12] on.']);
+  });
+
+  test('a video in a followed channel added before it has captions: summarized when a sync finds them, with summaries off', async () => {
+    video({ captions: false });
+    web.pages.set('/videos.xml', [200, 'application/atom+xml', VIDEO_FEED]);
+    feed.feed.store.addSource({ kind: 'youtube', platform: 'youtube', site: 'youtube.com', title: 'Some Channel', url: 'https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA', fetch_url: `${web.url}/videos.xml` });
+    await feed.api('POST', '/api/sync');
+    const [channelVideo] = await feed.items();
+    assert.equal((await add(`https://youtu.be/${ID}`)).id, channelVideo.id);
+    await feed.summarized();
+    assert.deepEqual([(await item(channelVideo.id)).summary_state, calls()], [null, []]);
+    video();
+    await feed.api('POST', '/api/sync');
+    await feed.summarized();
+    const v = await item(channelVideo.id);
+    assert.deepEqual([v.summary_state, v.summary], ['ready', 'A summary, from [0:12] on.']);
+    assert.equal((await feed.api('GET', '/api/state')).summaries.on, false);
   });
 
   test('the same link twice at once is added once', async () => {
