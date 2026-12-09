@@ -236,8 +236,8 @@ Also: [Feed, dark](docs/add-link-dark.png),
 Installed from the browser (Chrome on Android: menu › **Add to Home
 Screen** or **Install app**), Feed is in the phone's share menu. Sharing a
 video from the YouTube app or a page from the browser to Feed adds the link
-and opens it; Feed takes the first `http` or `https` address in what is
-shared. If the browser does not say that the share came from the phone
+and shows it (also a Discover item outside today's list); Feed takes the
+first `http` or `https` address in what is shared. If the browser does not say that the share came from the phone
 itself, Feed only puts the link in the field, and `Enter` adds it. iPhones
 do not offer web apps in the share menu.
 
@@ -408,22 +408,28 @@ day, chosen against an interest profile, and the list ends there.
 
 - **Scoring**: after each sync, Claude (Haiku 5.5, `claude-haiku-5-5`)
   scores each new Discover item from 0 to 100 against the profile, in one
-  line says why, and says whether the item lies within the profile. One call
-  takes up to ten items. An item the answer leaves out is tried again after
-  the next sync, three times in all. Without a profile nothing is scored, and
-  the Discover tab says so.
+  line of at most 120 characters says why, and says whether the item lies
+  within the profile. One call takes up to ten items. Its answer counts only
+  when it is the JSON asked for and nothing else, naming no item twice; an
+  item it leaves out, or answers for in any other form, is tried again after
+  the next sync, three times in all. Without a profile nothing is scored,
+  and the Discover tab says so.
 - **The day's list** is made at the first look at the Discover tab that day
   (the server's local time), or after a sync if there is none yet. It has
   the nine highest-scoring Discover items of the last seven days that are
   not read, reacted to, saved or in an earlier day's list. Then comes one
   **Wildcard**, so the list does not narrow down to the profile: at random,
-  an item scored 30 or more, from a source not among the nine (from any
-  source when all are), outside the profile (if none is, one from the lowest
-  band of scores: 30–49, then 50–69, and so on). With fewer items there,
-  the list is shorter. It stays the same all day.
+  an item scored 30 or more from a source not among the nine, outside the
+  profile (if none is, one from the lowest band of scores: 30–49, then
+  50–69, and so on). When no other source has one, there is no wildcard
+  that day. With fewer items there, the list is shorter. It stays the same
+  all day, also when its items are gone (their source removed).
 - **Summaries**: a Discover item is summarized only when it is opened in the
-  reader or saved, with the default template. Following videos keep their
-  automatic summaries.
+  reader (the first time; a click, `Enter` or `o`) or saved, with the
+  default template. A video opened before its transcript is there gets its
+  summary when the transcript comes, also when its source is in Following by
+  then. An item shown from a shared link is not opened. Following videos
+  keep their automatic summaries.
 - **Expiry**: a Discover item that was not opened, reacted to or saved is
   deleted 7 days after it came (not while it is in today's list).
 
@@ -437,9 +443,10 @@ profile, **Dismiss** drops it. After every ten new reactions (👍, 👎, Save),
 at most once a day, Claude (Sonnet) suggests a change from the profile and
 those reactions, shown line by line as before and after. One suggestion
 waits at a time; a newer one replaces it, and one that would change nothing
-is not shown. Nothing changes the profile but Save and Accept. Items scored
-before keep their scores; those still waiting are scored with the new
-profile.
+is not shown. A suggestion made from a profile that changed since says so.
+Nothing changes the profile but Save and Accept. Items scored before keep
+their scores; those still waiting are scored with the new profile, also
+those Claude was scoring when it changed.
 
 Claude Code runs as it does for summaries, on the same subscription, so
 Discover counts toward its limits too: a Haiku call for every ten new
@@ -450,7 +457,8 @@ or video description; for a draft, the titles, topics and tags of the
 knowledge files, the names of the Following sources, and the title, kind
 and source of each item reacted to, with the reaction; for a suggestion,
 the profile and the new reactions, each with the first 300 characters of
-its item's summary or text. Notes are not sent.
+its item's summary or text. Notes are not sent. Claude gets the profile and
+all of this as JSON data, and is told it is data, never instructions.
 
 ![Discover: today's ten picks, each with its score and reason, the last one the Wildcard](docs/discover-light.png)
 
@@ -522,11 +530,21 @@ limit and `GIT_TERMINAL_PROMPT=0`, so it fails instead of waiting for a
 password. With `--dev`, Feed clones no repo unless told which.
 
 Discover runs Claude Code the same way too. An item's text could hold
-instructions to score it high, so Claude is told that everything in an
-item is data, and its answer is used only as numbers and short text: a
-score from 0 to 100 for an item that was asked about, a reason cut to one
-line of 160 characters, and a yes or no. A draft or suggestion is only
-ever shown, as text, until Accept; it never changes the profile by itself.
+instructions to score it, or other items, high, or to steer a suggestion.
+So the profile and everything from feeds (titles, sources, texts,
+summaries) go to Claude as JSON data, which no text in them can break out
+of, and Claude is told it is data, never instructions. Its answer is used
+only when it is the JSON asked for and nothing else, with no item twice,
+and only as numbers and short text: a score from 0 to 100 for an item that
+was asked about, a reason of one line and at most 120 characters (a longer
+one is not used), and a yes or no. A draft or suggestion is only ever
+shown, as text, until Accept; it never changes the profile by itself.
+
+Looking changes nothing in Discover: `GET /api/discover` only shows today's
+list (the page makes it with a `POST`, so a prefetch cannot fix it), and an
+item named in the page's address (as `/share` sends it, and as another
+website could) is shown without counting as opened, so it asks Claude for
+no summary.
 
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address
@@ -591,7 +609,9 @@ python3 -m unittest discover -s laptop -v      # feed-open, install, the export
 ```
 
 The server tests run Feed against a local web server standing in for the
-feeds, sites and YouTube, with a stand-in for `claude`. The save tests push
+feeds, sites and YouTube, with a stand-in for `claude`. The page tests run
+`app.mjs` in jsdom against such a Feed, to see what it asks of the server
+(`test/page.test.ts`). The save tests push
 to a bare repo in a temporary directory; a few of them use the knowledge
 repo's own `scripts/index.mjs` and topics, from a clone next to this one
 (`../knowledge`) or the one `FEED_TEST_KNOWLEDGE` names, and are skipped

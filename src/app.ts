@@ -10,10 +10,10 @@ import { FetchError } from './fetch.ts';
 import { resolveSource } from './feeds.ts';
 import type { Guard } from './guard.ts';
 import { ValidationError, importData, templateFields } from './importer.ts';
-import { localDate, oneLine } from './knowledge.ts';
+import { oneLine } from './knowledge.ts';
 import { sharedUrl, type Links } from './links.ts';
 import type { Saver } from './saver.ts';
-import { ADDED, DISCOVER_DAYS, KEEP_READ_DAYS, clock, READER_STYLES, REACTIONS, TIERS, type Reaction, type Store, type Tier } from './store.ts';
+import { ADDED, DISCOVER_DAYS, KEEP_READ_DAYS, READER_STYLES, REACTIONS, TIERS, type Reaction, type Store, type Tier } from './store.ts';
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
 
@@ -149,25 +149,23 @@ export function createApp(deps: Deps): Hono {
   // --- reading
 
   // Discover: the profile, a suggestion waiting, what Claude does, and
-  // today's list once it is made (GET /api/discover makes it).
+  // today's list once it is made (made: POST /api/discover makes it).
   function discoverState() {
-    const day = localDate(clock.now());
     return {
       ...discover.snapshot(),
       sources: store.sources().filter((s) => s.tier === 'discover').length,
       profile: store.profile(),
       suggestion: store.pendingSuggestion(),
       keepDays: DISCOVER_DAYS,
-      day,
-      picks: store.picks(day),
+      ...discover.current(),
     };
   }
 
   app.get('/api/ping', (c) => c.json({ app: 'feed' }));
 
-  // Today's Discover list: made at the first view of the day, when a sync
-  // has not made it yet.
-  app.get('/api/discover', (c) => c.json(discover.today()));
+  // Today's Discover list, once it is made. A GET (or HEAD) changes
+  // nothing: a prefetch must not fix the day's list.
+  app.get('/api/discover', (c) => c.json(discover.current()));
 
   app.get('/api/state', (c) => {
     const preset = store.defaultTemplate();
@@ -201,6 +199,10 @@ export function createApp(deps: Deps): Hono {
   // --- changes
 
   app.post('/api/sync', async (c) => c.json(await syncer.run()));
+
+  // Today's Discover list, made now when a sync has not made it yet: the
+  // page asks at the first view of the Discover tab that day.
+  app.post('/api/discover', (c) => c.json(discover.today()));
 
   // {url, tier: "following" (the default) or "discover"}.
   app.post('/api/sources', async (c) => {

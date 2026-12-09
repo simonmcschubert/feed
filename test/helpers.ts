@@ -137,8 +137,9 @@ export const gzip = (text: string | Buffer) => zlib.gzipSync(text);
 // (or, for topic, Haiku): topic (a save's topic and tags), score (Discover),
 // draft and suggest (the profile). Each writes <role>-args and
 // <role>-prompt, answers what the file <role> says, else a default (score:
-// every item in the prompt, 95 - 5 × its number, outside the profile when
-// its number is a multiple of 5), and fails with <role>-fail.
+// every item in the prompt's JSON, 95 - 5 × its number, outside the profile
+// when its number is a multiple of 5), fails with <role>-fail, and while
+// <role>-hold is there, waits (after writing its prompt) to answer.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -167,16 +168,18 @@ process.stdin.on('end', () => {
   const given = (name, otherwise) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8') : otherwise());
   const text = role === 'summary' ? fs.readFileSync(file('answer'), 'utf8')
     : role === 'topic' ? given('topic', () => '{"topic": "AI", "tags": ["agents"]}')
-    : role === 'score' ? given('score', () => JSON.stringify([...prompt.toString().matchAll(/<item id="(\\d+)">/g)].map(([, n]) =>
-      ({ id: Number(n), score: 95 - 5 * Number(n), reason: 'Reason ' + n, fits_profile: Number(n) % 5 !== 0 }))))
+    : role === 'score' ? given('score', () => JSON.stringify(JSON.parse(prompt.toString().split('\\n\\n')[1]).items.map(({ id: n }) =>
+      ({ id: n, score: 95 - 5 * n, reason: 'Reason ' + n, fits_profile: n % 5 !== 0 }))))
     : role === 'draft' ? given('draft', () => '## More of\\n- AI agents\\n\\n## Less of\\n- Crypto')
     : given('suggest', () => JSON.stringify({ profile: '## More of\\n- AI agents\\n- Evals\\n\\n## Less of\\n- Crypto', reason: 'Liked two posts on evals' }));
   const answer = () => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }));
+  const hold = file(role + '-hold');
+  const held = () => (fs.existsSync(hold) ? setTimeout(held, 20) : answer());
   if (fs.existsSync(file('slow'))) {
     fs.writeFileSync(file('pid'), String(process.pid));
     setTimeout(answer, 30000);
   } else {
-    answer();
+    held();
   }
 });
 `;

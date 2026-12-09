@@ -157,7 +157,7 @@ ALTER TABLE items ADD COLUMN fits_profile INTEGER;  -- Discover: 1 within the pr
 ALTER TABLE items ADD COLUMN scored_at INTEGER;
 ALTER TABLE items ADD COLUMN score_tries INTEGER NOT NULL DEFAULT 0;  -- answers that left it out
 CREATE TABLE profile (
-  id INTEGER PRIMARY KEY CHECK (id = 1),  -- there is one
+  id INTEGER PRIMARY KEY CHECK (id = 1),  -- there is one; its revision is the setting profile_revision
   text TEXT NOT NULL,          -- Markdown, plain words: what more of, what less
   updated_at INTEGER NOT NULL
 );
@@ -166,7 +166,8 @@ CREATE TABLE profile_suggestions (
   kind TEXT NOT NULL,          -- draft (asked for) | update (from reactions)
   text TEXT NOT NULL,          -- the whole profile suggested
   reason TEXT NOT NULL,        -- one line
-  base TEXT,                   -- the profile when it was suggested; NULL: none
+  base TEXT,                   -- the profile Claude was given; NULL: none
+  base_revision INTEGER,       -- its revision
   created_at INTEGER NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending',  -- pending | accepted | dismissed | replaced (by a newer one)
   decided_at INTEGER
@@ -178,6 +179,20 @@ CREATE TABLE discover_picks (
   wildcard INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX discover_picks_day ON discover_picks(day);
+-- The days whose list was made: kept when the items in it are gone (a
+-- source removed), so a day never gets a second list.
+CREATE TABLE discover_days (
+  day TEXT PRIMARY KEY,        -- YYYY-MM-DD
+  made_at INTEGER NOT NULL
+);
+-- Each change of a reaction takes the next number of the setting
+-- reaction_revision, so a suggestion knows which reactions it was given,
+-- also of those in the same second. The ones before count in the order
+-- they came.
+ALTER TABLE reactions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+UPDATE reactions SET revision = r.n FROM (SELECT item_id, ROW_NUMBER() OVER (ORDER BY reacted_at, item_id) AS n FROM reactions) AS r
+  WHERE r.item_id = reactions.item_id;
+INSERT INTO settings (key, value) SELECT 'reaction_revision', CAST(COUNT(*) AS TEXT) FROM reactions;
 `,
 ];
 
@@ -258,6 +273,7 @@ export interface ScoreItem {
 export interface Profile {
   text: string;
   updated_at: number;
+  revision: number; // one more with each change, also a removal
 }
 
 export interface Suggestion {
@@ -266,6 +282,7 @@ export interface Suggestion {
   text: string;
   reason: string;
   base: string | null;
+  base_revision: number | null;
   created_at: number;
 }
 
@@ -278,7 +295,12 @@ export interface KeptReaction {
   saved: number;
   snapshot: string;
   reacted_at: number;
+  revision: number; // of its last change
 }
+
+// Counters in settings (Store.bump).
+const PROFILE_REVISION = 'profile_revision';
+const REACTION_REVISION = 'reaction_revision';
 
 export type Reaction = 'like' | 'dislike';
 export const REACTIONS: readonly Reaction[] = ['like', 'dislike'];
@@ -436,6 +458,15 @@ export class Store {
 
   setSetting(key: string, value: string): void {
     this.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', [key, value]);
+  }
+
+  /** The next number of a counter kept in settings: 1, 2, 3, never one
+   * twice, also across restarts. */
+  private bump(key: string): number {
+    return Number(this.query<{ value: string }>(
+      "INSERT INTO settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING value",
+      [key],
+    )[0].value);
   }
 
   readerStyle(): string {
@@ -740,9 +771,9 @@ export class Store {
     );
   }
 
-  /** Keeps a video's transcript. A video added by hand, or a Discover video
-   * opened in the reader before it had one, then gets its summary as one
-   * asked for in the reader: right away, also with summaries off. */
+  /** Keeps a video's transcript. A video added by hand then gets its
+   * summary as one asked for in the reader: right away, also with summaries
+   * off. */
   transcriptFetched(id: number, transcript: Transcript): void {
     this.transaction(() => {
       this.run(
@@ -753,8 +784,7 @@ export class Store {
       this.run(
         'UPDATE videos SET asked_at = ?, template_id = NULL, tries = 0, summary_error = NULL' +
           ' WHERE item_id = ? AND summary IS NULL AND asked_at IS NULL' +
-          ' AND item_id IN (SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id' +
-          `  WHERE s.kind = '${ADDED}' OR (s.tier = 'discover' AND i.opened_at IS NOT NULL))`,
+          ` AND item_id IN (SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id WHERE s.kind = '${ADDED}')`,
         [askStamp(), id],
       );
     });
@@ -907,11 +937,12 @@ export class Store {
 
   private keepReaction(item: NonNullable<ReturnType<Store['reactionItem']>>, reaction: Reaction | null, saved: boolean, note: string | null): void {
     this.run(
-      'INSERT INTO reactions (item_id, item_key, source_id, source_title, title, url, kind, reaction, saved, note, reacted_at, snapshot)' +
-        ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO UPDATE SET reaction = excluded.reaction,' +
+      'INSERT INTO reactions (item_id, item_key, source_id, source_title, title, url, kind, reaction, saved, note, reacted_at, snapshot, revision)' +
+        ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO UPDATE SET reaction = excluded.reaction,' +
         ' saved = MAX(saved, excluded.saved), note = COALESCE(excluded.note, note), reacted_at = excluded.reacted_at,' +
-        ' snapshot = excluded.snapshot, title = excluded.title, url = excluded.url, source_title = excluded.source_title',
-      [item.id, item.key, item.source_id, item.source_title, item.title, item.url, item.kind, reaction, saved ? 1 : 0, note, clock.now(), item.snapshot],
+        ' snapshot = excluded.snapshot, title = excluded.title, url = excluded.url, source_title = excluded.source_title, revision = excluded.revision',
+      [item.id, item.key, item.source_id, item.source_title, item.title, item.url, item.kind, reaction, saved ? 1 : 0, note, clock.now(), item.snapshot,
+        this.bump(REACTION_REVISION)],
     );
   }
 
@@ -922,8 +953,8 @@ export class Store {
       if (!item) return false;
       if (reaction) {
         this.keepReaction(item, reaction, false, null);
-      } else {
-        this.run('UPDATE reactions SET reaction = NULL, reacted_at = ? WHERE item_id = ?', [clock.now(), id]);
+      } else if (this.query('SELECT 1 FROM reactions WHERE item_id = ?', [id]).length) {
+        this.run('UPDATE reactions SET reaction = NULL, reacted_at = ?, revision = ? WHERE item_id = ?', [clock.now(), this.bump(REACTION_REVISION), id]);
         this.run('DELETE FROM reactions WHERE item_id = ? AND reaction IS NULL AND saved = 0', [id]);
       }
       return true;
@@ -1124,7 +1155,10 @@ export class Store {
   // once; opening a Discover item asks for its summary.
 
   /** The reader opened an item: the first time is kept. A Discover item
-   * without a summary then gets one (it gets none by itself). null for no
+   * without a summary then gets one (it gets none by itself), as a link
+   * added again does (links.ts): a video's is asked for also before its
+   * transcript is there, and then kept whatever happens to its source; an
+   * ask waiting stays, and tries used up before start again. null for no
    * such item; else whether a summary was asked for. */
   opened(id: number): { asked: boolean } | null {
     return this.transaction(() => {
@@ -1134,10 +1168,11 @@ export class Store {
         { ...this.waiting(), id },
       );
       if (!rows.length) return null;
-      this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]);
+      const first = this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]).changes > 0;
       const [item] = rows;
-      if (item.tier !== 'discover' || item.summary || item.summary_state) return { asked: false };
-      return { asked: item.kind === 'video' ? this.askSummary(id, null) : this.askArticleSummary(id, null) };
+      if (!first || item.tier !== 'discover' || item.summary) return { asked: false };
+      if (item.kind === 'video') return { asked: this.askSummaryUnlessAsked(id) };
+      return { asked: item.summary_state !== 'waiting' && this.askArticleSummary(id, null) };
     });
   }
 
@@ -1182,11 +1217,11 @@ export class Store {
    * Discover items of the last DISCOVER_DAYS that are not read, reacted to,
    * saved or in an earlier list, then a wildcard (wildcard()). Readable
    * items only: videos, and articles saved here. Returns how many it
-   * picked; 0 when the day had its list, or nothing is there to pick (then
-   * a later call tries again). */
+   * picked; 0 when the day had its list (also one whose items are gone
+   * since), or nothing is there to pick (then a later call tries again). */
   makePicks(day: string, random: () => number = Math.random): number {
     return this.transaction(() => {
-      if (this.query('SELECT 1 FROM discover_picks WHERE day = ? LIMIT 1', [day]).length) return 0;
+      if (this.dayMade(day)) return 0;
       const candidates = this.query<Candidate>(
         'SELECT i.id, i.source_id, i.score, i.fits_profile FROM items i JOIN sources so ON so.id = i.source_id' +
           " WHERE so.tier = 'discover' AND i.state != 'seen' AND i.score IS NOT NULL AND i.added_at > ? AND i.read_at IS NULL" +
@@ -1201,8 +1236,14 @@ export class Store {
       picks.forEach((pick, index) => {
         this.run('INSERT INTO discover_picks (item_id, day, rank, wildcard) VALUES (?, ?, ?, ?)', [pick.id, day, index + 1, pick === wild ? 1 : 0]);
       });
+      if (picks.length) this.run('INSERT INTO discover_days (day, made_at) VALUES (?, ?)', [day, clock.now()]);
       return picks.length;
     });
+  }
+
+  /** Whether the list of `day` was made. */
+  dayMade(day: string): boolean {
+    return this.query('SELECT 1 FROM discover_days WHERE day = ?', [day]).length > 0;
   }
 
   /** The list of `day`, in its order, with each item's score and reason. */
@@ -1219,27 +1260,36 @@ export class Store {
   // hand in Settings, or a suggestion of Claude's that was accepted.
 
   profile(): Profile | null {
-    return this.query<Profile>('SELECT text, updated_at FROM profile WHERE id = 1')[0] ?? null;
+    const [row] = this.query<Omit<Profile, 'revision'>>('SELECT text, updated_at FROM profile WHERE id = 1');
+    return row ? { ...row, revision: this.profileRevision() } : null;
+  }
+
+  /** One more with each change of the profile, also its removal: what
+   * Claude was given is still the profile while the revision is the same. */
+  profileRevision(): number {
+    return Number(this.setting(PROFILE_REVISION) ?? 0);
   }
 
   /** Keeps the profile; empty text removes it (Discover then scores nothing). */
   setProfile(text: string): void {
+    this.bump(PROFILE_REVISION);
     if (!text.trim()) this.run('DELETE FROM profile');
     else this.run('INSERT INTO profile (id, text, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at', [text, clock.now()]);
   }
 
   pendingSuggestion(): Suggestion | null {
-    return this.query<Suggestion>("SELECT id, kind, text, reason, base, created_at FROM profile_suggestions WHERE state = 'pending' ORDER BY id DESC LIMIT 1")[0] ?? null;
+    return this.query<Suggestion>("SELECT id, kind, text, reason, base, base_revision, created_at FROM profile_suggestions WHERE state = 'pending' ORDER BY id DESC LIMIT 1")[0] ?? null;
   }
 
   /** Keeps a suggestion for the profile, pending until accepted or
-   * dismissed; one pending before it is replaced. Returns its id. */
-  suggest(kind: Suggestion['kind'], text: string, reason: string): number {
+   * dismissed; one pending before it is replaced. `base`: the profile
+   * Claude was given, which may have changed since. Returns its id. */
+  suggest(kind: Suggestion['kind'], text: string, reason: string, base: Profile | null): number {
     return this.transaction(() => {
       this.run("UPDATE profile_suggestions SET state = 'replaced', decided_at = ? WHERE state = 'pending'", [clock.now()]);
       return this.run(
-        'INSERT INTO profile_suggestions (kind, text, reason, base, created_at) VALUES (?, ?, ?, ?, ?)',
-        [kind, text, reason, this.profile()?.text ?? null, clock.now()],
+        'INSERT INTO profile_suggestions (kind, text, reason, base, base_revision, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [kind, text, reason, base?.text ?? null, base?.revision ?? null, clock.now()],
       ).lastInsertRowid;
     });
   }
@@ -1256,16 +1306,22 @@ export class Store {
     });
   }
 
-  /** Reactions (👍, 👎, saved) made after `since`, the newest first. */
+  /** Reactions (👍, 👎, saved) changed after the revision `since`, the
+   * newest first. */
   reactionsSince(since: number, limit: number): KeptReaction[] {
     return this.query<KeptReaction>(
-      'SELECT title, source_title, kind, reaction, saved, snapshot, reacted_at FROM reactions WHERE reacted_at > ? ORDER BY reacted_at DESC, item_id DESC LIMIT ?',
+      'SELECT title, source_title, kind, reaction, saved, snapshot, reacted_at, revision FROM reactions WHERE revision > ? ORDER BY revision DESC LIMIT ?',
       [since, limit],
     );
   }
 
   countReactionsSince(since: number): number {
-    return Number(this.query<{ n: number }>('SELECT COUNT(*) AS n FROM reactions WHERE reacted_at > ?', [since])[0].n);
+    return Number(this.query<{ n: number }>('SELECT COUNT(*) AS n FROM reactions WHERE revision > ?', [since])[0].n);
+  }
+
+  /** The revision of the last change of a reaction; 0 before any. */
+  reactionRevision(): number {
+    return Number(this.setting(REACTION_REVISION) ?? 0);
   }
 }
 
@@ -1278,13 +1334,12 @@ interface Candidate {
 
 /** The wildcard of a day's list, so Discover does not narrow down to the
  * profile: at random, one scored at least WILDCARD_MIN from a source not in
- * the list yet (from any source when there is none), outside the profile
- * (fits_profile 0); when none is, one of the lowest band of scores (30 to
- * 49, 50 to 69, 70 to 89, 90 and up). null when none scored enough. */
+ * the list yet, outside the profile (fits_profile 0); when none is, one of
+ * the lowest band of scores (30 to 49, 50 to 69, 70 to 89, 90 and up).
+ * null when no other source has one that scored enough: the day then has
+ * no wildcard. */
 export function wildcard(rest: Candidate[], taken: Set<number>, random: () => number): Candidate | null {
-  const enough = rest.filter((c) => c.score >= WILDCARD_MIN);
-  const elsewhere = enough.filter((c) => !taken.has(c.source_id));
-  const pool = elsewhere.length ? elsewhere : enough;
+  const pool = rest.filter((c) => c.score >= WILDCARD_MIN && !taken.has(c.source_id));
   if (!pool.length) return null;
   const outside = pool.filter((c) => c.fits_profile === 0);
   const band = (c: Candidate) => Math.min(3, Math.floor((c.score - WILDCARD_MIN) / 20));

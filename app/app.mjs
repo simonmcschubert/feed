@@ -30,9 +30,10 @@ const state = {
   // Discover: Claude Code (claude), running, working (scoring | drafting |
   // suggesting), drafting (asked or running), error, waiting (items to
   // score), the models, sources (how many in Discover), profile ({text,
-  // updated_at}), suggestion (waiting to be accepted or dismissed),
-  // keepDays, and day and picks: today's list, once it is made.
-  discover: { claude: false, running: false, working: null, drafting: false, error: '', waiting: 0, scoreModel: '', profileModel: '', sources: 0, profile: null, suggestion: null, keepDays: 7, day: '', picks: [] },
+  // updated_at, revision}), suggestion (waiting to be accepted or
+  // dismissed), keepDays, and day, made and picks: today's list, once it is
+  // made.
+  discover: { claude: false, running: false, working: null, drafting: false, error: '', waiting: 0, scoreModel: '', profileModel: '', sources: 0, profile: null, suggestion: null, keepDays: 7, day: '', made: false, picks: [] },
   tab: 'following', // the Feed's tab: following | discover (kept in this browser)
   profileEdit: null, // Settings > Discover: the profile as typed, not saved yet
   addTier: 'following', // Settings > Sources: the tier of a source added
@@ -86,12 +87,11 @@ async function api(method, path, body) {
 }
 
 async function load() {
-  // The Discover tab asks for today's list, which makes it at the first
-  // view of the day; otherwise the state has it once it is made.
-  const [data, today] = await Promise.all([
-    api('GET', '/api/state'),
-    state.tab === 'discover' && state.view !== 'settings' ? api('GET', '/api/discover') : null,
-  ]);
+  const data = await api('GET', '/api/state');
+  // The state has today's Discover list once it is made. The Discover tab
+  // makes it, at the first view of the day, with a POST (a GET changes
+  // nothing).
+  const today = state.tab === 'discover' && state.view !== 'settings' && !data.discover.made ? await api('POST', '/api/discover') : null;
   state.sources = data.sources;
   state.items = data.items;
   state.discover = today ? { ...data.discover, ...today } : data.discover;
@@ -208,7 +208,7 @@ function signature() {
 
 function discoverSignature() {
   const { drafting, working, error, suggestion, profile, claude } = state.discover;
-  return JSON.stringify([drafting, working, error, suggestion?.id, profile?.updated_at, claude]);
+  return JSON.stringify([drafting, working, error, suggestion?.id, profile?.revision, claude]);
 }
 
 // The server syncs every hour; a window left open shows what it found.
@@ -273,7 +273,7 @@ function setTab(tab) {
 // the day.
 async function loadDiscover() {
   try {
-    Object.assign(state.discover, await api('GET', '/api/discover'));
+    Object.assign(state.discover, await api('POST', '/api/discover'));
   } catch (error) {
     toast(error.message);
     return;
@@ -299,7 +299,8 @@ function reveal(id) {
   return item;
 }
 
-// Opens an item in the reader. The server notes it, and asks for the
+// Opens an item in the reader, as the reader asked (a click, Enter, o, or
+// a link added in the field). The server notes it, and asks for the
 // summary of a Discover item, which gets none by itself.
 async function openItem(item) {
   if (!item) return;
@@ -317,7 +318,26 @@ async function openItem(item) {
     for (const copy of copies(item.id)) copy.summary_state = 'waiting';
     load().then(() => watch(), () => {}); // shows the summary once it is made
   }
-  state.reader = full;
+  showReader(full);
+}
+
+// Shows an item in the reader, noting nothing: one the address names
+// (#item=, from /share), which another site may have made. Opening it
+// from the list then notes it.
+async function viewItem(id) {
+  let item;
+  try {
+    item = await api('GET', `/api/items/${id}`);
+  } catch (error) {
+    toast(error.message === 'No such item' ? 'The shared item is no longer in Feed' : error.message, 5000);
+    return;
+  }
+  state.feedScroll = scrollY;
+  showReader(item);
+}
+
+function showReader(item) {
+  state.reader = item;
   state.view = 'reader';
   render();
   scrollTo(0, 0);
@@ -589,21 +609,23 @@ function leaveLinkField() {
   render();
 }
 
-// Opened from /share (the server added what a phone shared): opens the
-// item, or puts the link in the field with why it could not be added, or
-// waiting for Enter when another site sent it.
+// Opened from /share (the server added what a phone shared): shows the
+// item, also one of Discover not in today's list, or puts the link in the
+// field of Following with why it could not be added, or waiting for Enter
+// when another site sent it. Anyone can make such an address, so showing
+// the item notes nothing (viewItem()).
 function fromShare() {
   if (!location.hash) return;
   const params = new URLSearchParams(location.hash.slice(1));
   history.replaceState(null, '', location.pathname + location.search);
   const id = Number(params.get('item'));
   if (id) {
-    const item = reveal(id);
-    if (item) openItem(item);
-    else toast('The shared item is no longer in Feed', 5000);
+    if (reveal(id)) render(); // selected in its list, when it is in one
+    viewItem(id);
     return;
   }
   if (!params.has('add') && !params.has('error')) return;
+  if (state.tab !== 'following') setTab('following'); // the field is there
   state.view = 'feed';
   linkInput.value = params.get('add') ?? '';
   state.link.error = params.get('error') ?? '';
@@ -885,7 +907,7 @@ function pickRow(item, index) {
     h('span', { class: 'rank', 'aria-label': `Number ${item.rank}` }, String(item.rank)),
     h('span', { class: item.kind === 'video' ? 'kind video' : 'kind', 'aria-label': item.kind }, item.kind === 'video' ? '▶' : '¶'),
     h('span', { class: 'title' }, item.title),
-    item.wildcard ? h('span', { class: 'flag wild', title: 'Outside the profile, so Discover does not narrow down to it' }, 'Wildcard') : null,
+    item.wildcard ? h('span', { class: 'flag wild', title: 'From a source not among the nine and outside the profile (or else among its lowest scores), so Discover does not narrow down to it' }, 'Wildcard') : null,
     flag,
     h('span', { class: 'meta' }, `${sourceName(item)} · ${when(item.published || item.added_at)}`),
     reactionButtons(item),
@@ -1273,7 +1295,7 @@ function discoverSettings() {
       h('button', { type: 'button', onclick: draftProfile, disabled: drafting || !claude, title: `Claude (${profileModel}) drafts a profile; it comes back here to accept` }, drafting ? 'Drafting…' : 'Draft profile'),
       h('span', { class: 'muted small' }, profile ? `Saved ${when(profile.updated_at, true)}` : 'No profile yet: Discover scores nothing')));
   return h('div', {},
-    h('p', { class: 'muted small' }, `Discover shows the ten best items a day from the Discover sources: the nine Claude (${scoreModel}) scores highest against this profile, each with its reason, and a wildcard from outside the profile, so the list does not narrow down. Items not opened, reacted to or saved are deleted ${keepDays} days after they came. Discover items are summarized only when opened or saved.`),
+    h('p', { class: 'muted small' }, `Discover shows the ten best items a day from the Discover sources: the nine Claude (${scoreModel}) scores highest against this profile, each with its reason, and a wildcard from another source, outside the profile, so the list does not narrow down (none when no other source has one). Items not opened, reacted to or saved are deleted ${keepDays} days after they came. Discover items are summarized only when opened or saved.`),
     suggestion ? suggestionBox(suggestion, profile) : null,
     drafting ? h('p', { class: 'small notice' }, `Claude (${profileModel}) drafts a profile from the knowledge repo, the names of the Following sources and the reactions. It comes back here as a suggestion, in a minute or two.`) : null,
     !claude ? h('p', { class: 'small bad' }, NO_CLAUDE_DISCOVER) : null,
