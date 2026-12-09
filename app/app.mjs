@@ -1,8 +1,12 @@
-// Feed: the three views (Feed, Reader, Settings). The server syncs by itself
-// (on start, then every hour) and when Sync is pressed; it saves articles
-// cleaned up, summarizes videos, adds links typed in the Add link field or
-// shared from a phone, and saves items to the knowledge repo when Save is
-// pressed. This page shows what it has.
+// Feed: the three views (Feed, Reader, Settings); the Feed has two tabs,
+// Following (every item of the Following sources) and Discover (the day's
+// list of the best items of the Discover sources). The server syncs by
+// itself (on start, then every hour) and when Sync is pressed; it saves
+// articles cleaned up, summarizes videos, adds links typed in the Add link
+// field or shared from a phone, saves items to the knowledge repo when Save
+// is pressed, and has Claude score Discover items against the interest
+// profile. This page shows what it has.
+import { lineDiff } from './diff.mjs';
 import { atTime, linkAttributes, loadOpenInApps, prepareLinks, saveOpenInApps } from './links.mjs';
 import { clock, parseMarkdown } from './markdown.mjs';
 
@@ -23,6 +27,15 @@ const state = {
   // Saves to the knowledge repo: running, working (an item's id), error (of
   // the last one), waiting (items), dir (the clone), remote, model (topics).
   saves: { running: false, working: null, error: '', waiting: 0, dir: '', remote: null, model: '' },
+  // Discover: Claude Code (claude), running, working (scoring | drafting |
+  // suggesting), drafting (asked or running), error, waiting (items to
+  // score), the models, sources (how many in Discover), profile ({text,
+  // updated_at}), suggestion (waiting to be accepted or dismissed),
+  // keepDays, and day and picks: today's list, once it is made.
+  discover: { claude: false, running: false, working: null, drafting: false, error: '', waiting: 0, scoreModel: '', profileModel: '', sources: 0, profile: null, suggestion: null, keepDays: 7, day: '', picks: [] },
+  tab: 'following', // the Feed's tab: following | discover (kept in this browser)
+  profileEdit: null, // Settings > Discover: the profile as typed, not saved yet
+  addTier: 'following', // Settings > Sources: the tier of a source added
   noting: null, // Save pressed: the id of the item whose note is being written
   editing: null, // the template being edited in Settings: {id (null: a new one), name, prompt}
   pickedTemplate: null, // the reader's template for the next summary; null: the default
@@ -73,9 +86,15 @@ async function api(method, path, body) {
 }
 
 async function load() {
-  const data = await api('GET', '/api/state');
+  // The Discover tab asks for today's list, which makes it at the first
+  // view of the day; otherwise the state has it once it is made.
+  const [data, today] = await Promise.all([
+    api('GET', '/api/state'),
+    state.tab === 'discover' && state.view !== 'settings' ? api('GET', '/api/discover') : null,
+  ]);
   state.sources = data.sources;
   state.items = data.items;
+  state.discover = today ? { ...data.discover, ...today } : data.discover;
   state.dataDir = data.dataDir;
   state.keepReadDays = data.keepReadDays;
   state.syncMinutes = data.syncMinutes;
@@ -121,7 +140,7 @@ async function sync() {
 async function refreshReader() {
   if (state.view !== 'reader') return false;
   const open = state.reader;
-  const item = state.items.find((i) => i.id === open.id);
+  const item = findItem(open.id);
   if (!item) return false;
   // Marked read or unread on another device.
   const readChanged = Boolean(item.read_at) !== Boolean(open.read_at);
@@ -153,7 +172,7 @@ async function watch() {
   if (watching) return;
   watching = true;
   try {
-    while (state.summaries.running || state.serverSyncing || state.saves.running) {
+    while (state.summaries.running || state.serverSyncing || state.saves.running || state.discover.running) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
       if (state.syncing || state.adding || state.link.adding) continue; // they load and render themselves
       await refresh();
@@ -166,19 +185,30 @@ async function watch() {
 }
 
 // Loads what is new on the server and shows it, unless Settings is open or
-// a note is being written, which would lose what is typed.
+// a note is being written, which would lose what is typed. In Settings, a
+// change to Discover (a draft that came back, say) is shown in its section
+// only, which keeps what is typed in the profile.
 async function refresh() {
   const before = signature();
+  const profileBefore = discoverSignature();
   await load();
   const changed = (await refreshReader()) || signature() !== before;
   setStatus(updated());
   if (changed && state.view !== 'settings' && state.noting === null) render();
   else $('sync').disabled = state.syncing || state.serverSyncing;
+  if (state.view === 'settings' && discoverSignature() !== profileBefore) renderDiscoverSettings();
 }
 
 function signature() {
-  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:` +
-    state.items.map((i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}.${i.reaction}.${i.save_state}`).join();
+  const row = (i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}.${i.reaction}.${i.save_state}`;
+  const { working, waiting, error, picks } = state.discover;
+  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:${working}:${waiting}:${error}:` +
+    `${state.items.map(row).join()}:${picks.map((i) => `${row(i)}.${i.rank}`).join()}`;
+}
+
+function discoverSignature() {
+  const { drafting, working, error, suggestion, profile, claude } = state.discover;
+  return JSON.stringify([drafting, working, error, suggestion?.id, profile?.updated_at, claude]);
 }
 
 // The server syncs every hour; a window left open shows what it found.
@@ -191,8 +221,22 @@ document.addEventListener('visibilitychange', () => {
 
 // --- actions --------------------------------------------------------------------------
 
+// The items of the tab shown: Following, of the source picked; Discover,
+// today's list.
 function visible() {
-  return state.items.filter((i) => (state.show === 'all' || !i.read_at) && (!state.source || i.source_id === state.source));
+  const shown = (i) => state.show === 'all' || !i.read_at;
+  if (state.tab === 'discover') return state.discover.picks.filter(shown);
+  return state.items.filter((i) => shown(i) && (!state.source || i.source_id === state.source));
+}
+
+// An item of either tab, or null.
+function findItem(id) {
+  return state.items.find((i) => i.id === id) ?? state.discover.picks.find((i) => i.id === id) ?? null;
+}
+
+// Every copy of an item this page holds, to change them together.
+function copies(id) {
+  return [state.items.find((i) => i.id === id), state.discover.picks.find((i) => i.id === id), state.reader?.id === id && state.reader].filter(Boolean);
 }
 
 function sourceOf(item) {
@@ -204,6 +248,39 @@ function feedSources() {
   return state.sources.filter((s) => s.kind !== 'added');
 }
 
+// The sources whose items Following shows: Following ones and Added.
+function followingSources() {
+  return state.sources.filter((s) => s.tier !== 'discover');
+}
+
+const unreadIn = (items) => items.filter((i) => !i.read_at).length;
+
+// The Feed's tab, kept in this browser.
+function setTab(tab) {
+  if (state.tab === tab && state.view === 'feed') return;
+  state.tab = tab;
+  state.selected = 0;
+  try {
+    storage()?.setItem('feed.tab', tab);
+  } catch {
+    // not kept
+  }
+  show('feed');
+  if (tab === 'discover') loadDiscover();
+}
+
+// Today's list, when the Discover tab is shown: made at the first view of
+// the day.
+async function loadDiscover() {
+  try {
+    Object.assign(state.discover, await api('GET', '/api/discover'));
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  if (state.view === 'feed' && state.tab === 'discover') render();
+}
+
 // Where an item comes from: a link added by hand names its channel or site.
 function sourceName(item) {
   return item.source_name || sourceOf(item)?.title || '';
@@ -211,8 +288,9 @@ function sourceName(item) {
 
 // Shows an item in the feed, selected, turning off the filters that hide it.
 function reveal(id) {
-  const item = state.items.find((i) => i.id === id);
+  const item = findItem(id);
   if (!item) return null;
+  state.tab = state.items.includes(item) ? 'following' : 'discover';
   if (state.source && item.source_id !== state.source) state.source = 0;
   if (item.read_at && state.show === 'unread') state.show = 'all';
   state.view = 'feed';
@@ -221,17 +299,23 @@ function reveal(id) {
   return item;
 }
 
+// Opens an item in the reader. The server notes it, and asks for the
+// summary of a Discover item, which gets none by itself.
 async function openItem(item) {
   if (!item) return;
   state.feedScroll = scrollY;
   let full = item;
-  if (item.state === 'ready' || item.kind === 'video') {
-    try {
-      full = await api('GET', `/api/items/${item.id}`);
-    } catch (error) {
-      toast(error.message);
-      return;
-    }
+  let asked = false;
+  try {
+    asked = (await api('POST', `/api/items/${item.id}/open`)).asked;
+    if (item.state === 'ready' || item.kind === 'video') full = await api('GET', `/api/items/${item.id}`);
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  if (asked) {
+    for (const copy of copies(item.id)) copy.summary_state = 'waiting';
+    load().then(() => watch(), () => {}); // shows the summary once it is made
   }
   state.reader = full;
   state.view = 'reader';
@@ -316,9 +400,7 @@ async function setRead(item, read) {
     return;
   }
   const stamp = read ? Math.floor(Date.now() / 1000) : null;
-  for (const i of [item, state.items.find((x) => x.id === item.id), state.reader?.id === item.id && state.reader]) {
-    if (i) i.read_at = stamp;
-  }
+  for (const i of [item, ...copies(item.id)]) i.read_at = stamp;
   render();
 }
 
@@ -331,10 +413,9 @@ async function react(item, reaction) {
     toast(error.message);
     return;
   }
-  for (const i of [item, state.items.find((x) => x.id === item.id), state.reader?.id === item.id && state.reader]) {
-    if (i) i.reaction = next;
-  }
+  for (const i of [item, ...copies(item.id)]) i.reaction = next;
   render();
+  load().then(() => watch(), () => {}); // enough reactions: Claude may suggest a change to the profile
 }
 
 function canSave(item) {
@@ -381,6 +462,60 @@ async function setAutoSave(source, on) {
   render();
 }
 
+async function setTier(source, tier) {
+  try {
+    await api('POST', `/api/sources/${source.id}/tier`, { tier });
+    await load();
+    toast(tier === 'discover' ? `${source.title} is in Discover now` : `${source.title} is in Following now`);
+  } catch (error) {
+    toast(error.message);
+  }
+  render();
+  watch();
+}
+
+// Settings > Discover: the profile as typed is saved; empty removes it.
+async function saveProfile() {
+  const text = state.profileEdit ?? state.discover.profile?.text ?? '';
+  try {
+    await api('POST', '/api/profile', { text });
+    state.profileEdit = null;
+    await load();
+    toast(text.trim() ? 'Profile saved' : 'Profile removed');
+  } catch (error) {
+    toast(error.message, 6000);
+  }
+  render();
+  watch();
+}
+
+// Claude drafts a profile in the background; it comes back as a suggestion.
+async function draftProfile() {
+  try {
+    await api('POST', '/api/profile/draft');
+    await load();
+  } catch (error) {
+    toast(error.message, 6000);
+  }
+  renderDiscoverSettings();
+  watch();
+}
+
+async function decideSuggestion(suggestion, decision) {
+  if (decision === 'accept' && state.profileEdit !== null && state.profileEdit !== (state.discover.profile?.text ?? '')
+    && !confirm('Accepting replaces the profile, and what is typed in it but not saved.')) return;
+  try {
+    await api('POST', `/api/profile/suggestions/${suggestion.id}/${decision}`);
+    if (decision === 'accept') state.profileEdit = null;
+    await load();
+    toast(decision === 'accept' ? 'Profile updated' : 'Suggestion dismissed');
+  } catch (error) {
+    toast(error.message);
+  }
+  render();
+  watch();
+}
+
 async function markAllRead() {
   const ids = visible().filter((i) => !i.read_at).map((i) => i.id);
   if (!ids.length || !confirm(`Mark ${ids.length} ${ids.length === 1 ? 'item' : 'items'} as read?`)) return;
@@ -397,7 +532,7 @@ async function addSource(address) {
   state.adding = true;
   render();
   try {
-    const result = await api('POST', '/api/sources', { url: address });
+    const result = await api('POST', '/api/sources', { url: address, tier: state.addTier });
     await load();
     setStatus(updated());
     toast(`Added ${result.source.title}`);
@@ -427,7 +562,8 @@ async function addLink(value) {
     linkInput.value = '';
     linkInput.blur();
     state.link.adding = false;
-    reveal(added.id);
+    // An item of a Discover source not in today's list opens in the reader.
+    if (!reveal(added.id)) openItem({ id: added.id, kind: added.kind, state: 'ready' });
     setStatus(updated());
     toast(added.existing ? `Already in Feed: ${added.title}` : `Added ${added.title}`, 4000);
   } catch (error) {
@@ -439,6 +575,7 @@ async function addLink(value) {
 }
 
 function focusLinkField() {
+  if (state.tab !== 'following') setTab('following');
   if (state.view !== 'feed') show('feed');
   linkInput.focus();
   linkInput.select();
@@ -576,7 +713,7 @@ function render() {
 }
 
 function renderView() {
-  const unread = state.items.filter((i) => !i.read_at).length;
+  const unread = unreadIn(state.items) + unreadIn(state.discover.picks);
   document.title = unread ? `Feed (${unread})` : 'Feed';
   $('nav').replaceChildren(
     h('button', { class: state.view !== 'settings' ? 'tab active' : 'tab', onclick: () => show('feed'), title: 'Ctrl+1' }, 'Feed', unread ? h('span', { class: 'count' }, String(unread)) : null),
@@ -606,7 +743,11 @@ function updated() {
     : claude && error && waiting ? 'a summary failed' : '';
   const saves = state.saves;
   const saving = saves.working !== null ? 'saving to knowledge' : saves.error && saves.waiting ? 'a save failed' : '';
-  return [line, more, saving].filter(Boolean).join(' · ');
+  const discover = state.discover;
+  const scoring = discover.working === 'scoring' ? `scoring ${discover.waiting} for Discover`
+    : discover.working === 'drafting' ? 'drafting the profile'
+    : discover.working === 'suggesting' ? 'looking at the profile' : '';
+  return [line, more, saving, scoring].filter(Boolean).join(' · ');
 }
 
 function setStatus(text) {
@@ -614,22 +755,41 @@ function setStatus(text) {
   $('status').textContent = text;
 }
 
+// The Feed's two tabs, each with its unread items.
+function feedTabs() {
+  const tab = (name, label, count, key) => h('button', {
+    type: 'button', role: 'tab', class: state.tab === name ? 'tab active' : 'tab', 'aria-selected': state.tab === name ? 'true' : 'false',
+    title: key, onclick: () => setTab(name),
+  }, label, count ? h('span', { class: 'count' }, String(count)) : null);
+  return h('div', { class: 'feed-tabs', role: 'tablist', 'aria-label': 'Feed' },
+    tab('following', 'Following', unreadIn(state.items), 'f'),
+    tab('discover', 'Discover', unreadIn(state.discover.picks), 'd'));
+}
+
+function showSwitch() {
+  return h('div', { class: 'switch' },
+    h('button', { class: state.show === 'unread' ? 'on' : '', onclick: () => { state.show = 'unread'; render(); }, title: 'u' }, 'Unread'),
+    h('button', { class: state.show === 'all' ? 'on' : '', onclick: () => { state.show = 'all'; render(); }, title: 'u' }, 'All'));
+}
+
+const HINT = 'f/d following/discover · j/k move · enter open · a add link · m read · +/- like/dislike · b save · u unread/all · r sync';
+
 function renderFeed() {
+  if (state.tab === 'discover') return renderDiscover();
   const items = visible();
   state.selected = Math.max(0, Math.min(state.selected, items.length - 1));
   const unreadHere = items.filter((i) => !i.read_at).length;
   linkInput.readOnly = state.link.adding;
+  const menu = followingSources();
+  if (state.source && !menu.some((s) => s.id === state.source)) state.source = 0;
   const toolbar = h(
     'div',
     { class: 'toolbar' },
-    h('div', { class: 'switch' },
-      h('button', { class: state.show === 'unread' ? 'on' : '', onclick: () => { state.show = 'unread'; render(); }, title: 'u' }, 'Unread'),
-      h('button', { class: state.show === 'all' ? 'on' : '', onclick: () => { state.show = 'all'; render(); }, title: 'u' }, 'All'),
-    ),
-    state.sources.length > 1
+    showSwitch(),
+    menu.length > 1
       ? h('select', { 'aria-label': 'Source', onchange: (e) => { state.source = Number(e.target.value); state.selected = 0; render(); } },
           h('option', { value: '0' }, 'All sources'),
-          state.sources.map((s) => h('option', { value: String(s.id), selected: s.id === state.source }, s.title)))
+          menu.map((s) => h('option', { value: String(s.id), selected: s.id === state.source }, s.title)))
       : null,
     h('form', { class: 'add-link', onsubmit: (e) => { e.preventDefault(); addLink(linkInput.value); } },
       linkInput,
@@ -657,8 +817,81 @@ function renderFeed() {
       state.noting === item.id ? h('li', { class: 'note-row' }, noteForm(item)) : null,
     ]));
   }
-  main.replaceChildren(...[toolbar, linkLine, body, h('p', { class: 'hint' }, 'j/k move · enter open · a add link · m read · +/- like/dislike · b save · u unread/all · r sync')].filter(Boolean));
+  main.replaceChildren(...[feedTabs(), toolbar, linkLine, body, h('p', { class: 'hint' }, HINT)].filter(Boolean));
   main.querySelector('.items .selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+// Discover: today's list, the best nine by score and a wildcard, each with
+// Claude's reason. It ends there; tomorrow brings a new one.
+function renderDiscover() {
+  const discover = state.discover;
+  const items = visible();
+  state.selected = Math.max(0, Math.min(state.selected, items.length - 1));
+  const toolbar = h('div', { class: 'toolbar' },
+    showSwitch(),
+    h('span', { class: 'muted small discover-day' }, discoverLine()),
+    h('span', { class: 'grow' }),
+    h('button', { onclick: markAllRead, disabled: !unreadIn(items) }, 'Mark all read'));
+  const settings = (text) => h('a', { href: '#', onclick: (e) => { e.preventDefault(); show('settings'); main.querySelector('#discover-settings')?.scrollIntoView(); } }, text);
+  let body;
+  if (!discover.sources) {
+    body = h('div', { class: 'empty' },
+      h('p', {}, 'No Discover sources yet.'),
+      h('p', { class: 'muted' }, 'Discover shows the ten best items a day from a larger pool of sources. Add them in ',
+        settings('Settings'), ' with Discover picked, or move a source there.'));
+  } else if (!discover.profile) {
+    body = h('div', { class: 'empty' },
+      h('p', {}, 'Discover ranks items against an interest profile, and there is none yet.'),
+      h('p', { class: 'muted' }, discover.suggestion ? 'A draft is waiting in ' : 'Write one, or let Claude draft it from the knowledge repo, in ',
+        settings('Settings › Discover'), discover.suggestion ? ': accept it, or change it after.' : '.'));
+  } else if (!discover.picks.length) {
+    body = h('div', { class: 'empty' },
+      h('p', {}, discover.waiting ? `Claude scores ${discover.waiting} new ${discover.waiting === 1 ? 'item' : 'items'} first.` : 'Nothing to pick today yet.'),
+      h('p', { class: 'muted' }, discover.waiting && discover.claude
+        ? 'The list is made once they are scored, after the next sync (r).'
+        : !discover.claude ? NO_CLAUDE_DISCOVER : 'New items come with each sync; the list is made after the first sync that brings some.'));
+  } else if (!items.length) {
+    body = h('div', { class: 'empty' }, h('p', {}, 'All of today’s picks are read.'), h('p', { class: 'muted' }, 'A new list comes tomorrow.'));
+  } else {
+    body = h('ul', { class: 'items picks' }, items.flatMap((item, index) => [
+      pickRow(item, index),
+      state.noting === item.id ? h('li', { class: 'note-row' }, noteForm(item)) : null,
+    ]));
+  }
+  const end = items.length ? h('p', { class: 'list-end muted' }, 'That is today’s list. A new one comes tomorrow.') : null;
+  main.replaceChildren(...[feedTabs(), toolbar, discover.error ? h('p', { class: 'link-line bad' }, discover.error) : null,
+    body, end, h('p', { class: 'hint' }, HINT)].filter(Boolean));
+  main.querySelector('.items .selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+// "Wednesday, 9 December · 10 picks · Claude scores 4 new items"
+function discoverLine() {
+  const { day, picks, waiting, working } = state.discover;
+  const date = day ? new Date(`${day}T12:00:00`).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' }) : '';
+  const scoring = working === 'scoring' ? `Claude scores ${waiting} new ${waiting === 1 ? 'item' : 'items'}` : '';
+  return [date, picks.length ? `${picks.length} ${picks.length === 1 ? 'pick' : 'picks'}` : '', scoring].filter(Boolean).join(' · ');
+}
+
+const NO_CLAUDE_DISCOVER = 'Discover needs Claude Code on the server, which Feed did not find. Install it there and log in by running claude once.';
+
+function pickRow(item, index) {
+  const flag = item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing') : null;
+  return h(
+    'li',
+    {
+      class: ['item', 'pick', item.read_at ? 'read' : '', index === state.selected ? 'selected' : ''].join(' ').trim(),
+      onclick: () => { state.selected = index; openItem(item); },
+    },
+    h('span', { class: 'rank', 'aria-label': `Number ${item.rank}` }, String(item.rank)),
+    h('span', { class: item.kind === 'video' ? 'kind video' : 'kind', 'aria-label': item.kind }, item.kind === 'video' ? '▶' : '¶'),
+    h('span', { class: 'title' }, item.title),
+    item.wildcard ? h('span', { class: 'flag wild', title: 'Outside the profile, so Discover does not narrow down to it' }, 'Wildcard') : null,
+    flag,
+    h('span', { class: 'meta' }, `${sourceName(item)} · ${when(item.published || item.added_at)}`),
+    reactionButtons(item),
+    h('span', { class: 'reason' },
+      h('span', { class: 'score', title: 'How well it fits the profile, 0 to 100 (Claude)' }, String(item.score)), ' ', item.reason),
+  );
 }
 
 function feedRow(item, index) {
@@ -770,7 +1003,7 @@ function renderReader() {
   const note = state.noting === item.id ? h('div', { class: 'reader-note' }, noteForm(item)) : null;
   if (item.kind === 'video') {
     const article = videoReader(item);
-    article.querySelector('.meta')?.after(...[saveLine(item)].filter(Boolean));
+    article.querySelector('.meta')?.after(...[discoverNote(item), saveLine(item)].filter(Boolean));
     main.replaceChildren(...[bar, note, article].filter(Boolean));
     return;
   }
@@ -780,6 +1013,7 @@ function renderReader() {
     h('h1', {}, item.title),
     h('p', { class: 'meta' }, meta),
     removedLine(item.removed),
+    discoverNote(item),
     saveLine(item),
     articleSummary(item));
   if (item.state === 'ready') {
@@ -793,6 +1027,14 @@ function renderReader() {
     article.append(h('p', { class: 'notice' }, 'This article is saved during the next sync (r).'));
   }
   main.replaceChildren(...[bar, note, article].filter(Boolean));
+}
+
+// A Discover item: its place in today's list, its score and Claude's reason.
+function discoverNote(item) {
+  if (item.tier !== 'discover' || item.score == null) return null;
+  const pick = state.discover.picks.find((i) => i.id === item.id);
+  const where = pick ? `Discover #${pick.rank}${pick.wildcard ? ', the wildcard' : ''}` : 'Discover';
+  return h('p', { class: 'discover-note' }, `${where} · ${item.score}: ${item.reason ?? ''}`);
 }
 
 // Where the item was saved in knowledge, or why not yet.
@@ -933,21 +1175,30 @@ function renderSettings() {
     if (value && (await addSource(value))) input.value = '';
   } },
     input,
+    tierSelect(state.addTier, (tier) => { state.addTier = tier; }, state.adding),
     h('button', { type: 'submit', disabled: state.adding }, state.adding ? 'Adding…' : 'Add'));
 
-  // Added, the built-in source of links added by hand, is listed last; it
-  // is not synced and cannot be removed.
-  const sources = h('ul', { class: 'sources' }, state.sources.map((s) => h('li', {},
+  // Following first, then Discover; Added, the built-in source of links
+  // added by hand, ends Following: it is not synced and cannot be removed.
+  const row = (s) => h('li', {},
     h('div', { class: 'grow' },
       h('div', { class: 'name' }, s.title),
       h('div', { class: s.error ? 'meta bad' : 'meta' },
         s.kind === 'added' ? 'Built in: the links added in the Feed (a) or shared from a phone · not synced'
           : [s.kind === 'youtube' ? 'YouTube' : s.site, KIND_NAMES[s.kind],
             s.error ? `failed: ${s.error}` : s.synced_at ? `synced ${when(s.synced_at, true)}` : 'not synced yet'].join(' · '))),
+    s.kind === 'added' ? null : tierSelect(s.tier, (tier) => setTier(s, tier)),
     h('label', { class: 'toggle auto-save', title: 'Save each new item of this source to knowledge' },
       h('input', { type: 'checkbox', checked: s.auto_save, onchange: (e) => setAutoSave(s, e.target.checked) }),
       h('span', {}, 'Auto-save')),
-    s.kind === 'added' ? null : h('button', { onclick: () => removeSource(s) }, 'Remove'))));
+    s.kind === 'added' ? null : h('button', { onclick: () => removeSource(s) }, 'Remove'));
+  const following = state.sources.filter((s) => s.tier !== 'discover');
+  const discovering = state.sources.filter((s) => s.tier === 'discover');
+  const sources = h('div', {},
+    h('h3', {}, 'Following', h('span', { class: 'muted' }, ' · every item, newest first')),
+    h('ul', { class: 'sources' }, following.map(row)),
+    h('h3', {}, 'Discover', h('span', { class: 'muted' }, ' · the best ten a day, with Claude’s reasons')),
+    discovering.length ? h('ul', { class: 'sources' }, discovering.map(row)) : h('p', { class: 'muted small' }, 'None yet: pick Discover when adding a source, or move one here with its menu.'));
 
   const every = state.syncMinutes ? `every ${state.syncMinutes === 60 ? 'hour' : `${state.syncMinutes} minutes`}` : 'only when it starts';
   main.replaceChildren(h('div', { class: 'settings' },
@@ -955,6 +1206,8 @@ function renderSettings() {
     sources,
     form,
     h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary. A single link goes in the Add link field of the Feed instead, and is listed under Added. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
+    h('h2', { id: 'discover-heading' }, 'Discover'),
+    h('div', { id: 'discover-settings' }, discoverSettings()),
     h('h2', {}, 'Summaries'),
     summarySettings(),
     h('h2', {}, 'Knowledge'),
@@ -971,11 +1224,79 @@ function renderSettings() {
       h('span', {}, 'Open videos and X links in Omarchy apps on this device')),
     h('p', { class: 'muted small' }, 'On an Omarchy laptop set up with laptop/install, videos then play in the YouTube app and links to X open in the X app, in place of what the app showed. Other links, and all links with this off, open in a new browser tab. This is kept in this browser only.'),
     h('h2', {}, 'Data'),
-    h('p', {}, 'Saved on the server in ', h('code', {}, state.dataDir), `. Read items are deleted ${state.keepReadDays} days after they were marked read.`),
+    h('p', {}, 'Saved on the server in ', h('code', {}, state.dataDir), `. Read items are deleted ${state.keepReadDays} days after they were marked read; Discover items not opened, liked or saved, ${state.discover.keepDays} days after they came.`),
     h('h2', {}, 'Keys'),
     h('table', { class: 'keys' }, KEYS.map(([key, what]) => h('tr', {}, h('td', {}, h('kbd', {}, key)), h('td', {}, what)))),
   ));
   if (!feedSources().length && !state.adding) input.focus();
+}
+
+// A source's tier: Following or Discover.
+function tierSelect(value, onchange, disabled = false) {
+  return h('select', { class: 'tier', 'aria-label': 'Tier', title: 'Following shows every item; Discover the best ten a day', disabled, onchange: (e) => onchange(e.target.value) },
+    h('option', { value: 'following', selected: value === 'following' }, 'Following'),
+    h('option', { value: 'discover', selected: value === 'discover' }, 'Discover'));
+}
+
+// Settings > Discover, shown again by itself when a draft or a suggestion
+// comes back, keeping what is typed in the profile and where.
+function renderDiscoverSettings() {
+  const holder = $('discover-settings');
+  if (!holder) return;
+  const typing = document.activeElement?.closest?.('#discover-settings textarea') ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+  holder.replaceChildren(discoverSettings());
+  if (typing) {
+    const area = holder.querySelector('textarea');
+    area.focus({ preventScroll: true });
+    area.setSelectionRange(...typing);
+  }
+}
+
+// Settings > Discover: the interest profile Claude ranks Discover items
+// against, Draft, and Claude's suggestion waiting to be accepted.
+function discoverSettings() {
+  const { claude, drafting, error, profile, suggestion, scoreModel, profileModel, keepDays } = state.discover;
+  const text = state.profileEdit ?? profile?.text ?? '';
+  const area = h('textarea', {
+    rows: '12', class: 'profile', 'aria-label': 'Interest profile', spellcheck: 'true',
+    placeholder: '## More of\n- …\n\n## Less of\n- …',
+    oninput: (e) => {
+      state.profileEdit = e.target.value;
+      save.disabled = state.profileEdit === (profile?.text ?? '');
+    },
+  }, text);
+  const save = h('button', { type: 'submit', disabled: state.profileEdit === null || state.profileEdit === (profile?.text ?? '') }, 'Save');
+  const form = h('form', { class: 'profile-editor', onsubmit: (e) => { e.preventDefault(); saveProfile(); } },
+    area,
+    h('div', { class: 'row' },
+      save,
+      h('button', { type: 'button', onclick: draftProfile, disabled: drafting || !claude, title: `Claude (${profileModel}) drafts a profile; it comes back here to accept` }, drafting ? 'Drafting…' : 'Draft profile'),
+      h('span', { class: 'muted small' }, profile ? `Saved ${when(profile.updated_at, true)}` : 'No profile yet: Discover scores nothing')));
+  return h('div', {},
+    h('p', { class: 'muted small' }, `Discover shows the ten best items a day from the Discover sources: the nine Claude (${scoreModel}) scores highest against this profile, each with its reason, and a wildcard from outside the profile, so the list does not narrow down. Items not opened, liked or saved are deleted ${keepDays} days after they came. Discover items are summarized only when opened or saved.`),
+    suggestion ? suggestionBox(suggestion, profile) : null,
+    drafting ? h('p', { class: 'small notice' }, `Claude (${profileModel}) drafts a profile from the knowledge repo, the names of the Following sources and the reactions. It comes back here as a suggestion, in a minute or two.`) : null,
+    !claude ? h('p', { class: 'small bad' }, NO_CLAUDE_DISCOVER) : null,
+    error ? h('p', { class: 'small bad' }, error) : null,
+    form,
+    h('p', { class: 'muted small' }, `What Discover sends to Anthropic, through Claude Code on the server's subscription (it counts toward its limits): to score, the profile and each new item's title, source, date and first 1,500 characters; for Draft, the titles, topics and tags of the newest 200 files in the knowledge repo, the names of the Following sources, and the titles of the items reacted to; after every 10 new reactions (once a day at most), the profile and those reactions, with the start of each item's summary or text, for Claude (${profileModel}) to suggest a change. Notes stay here. Nothing changes the profile until it is accepted.`));
+}
+
+// A suggestion of Claude's for the profile: why, and what it changes, line
+// by line, against the profile now.
+function suggestionBox(suggestion, profile) {
+  const now = profile?.text ?? '';
+  const stale = (suggestion.base ?? '') !== now;
+  return h('div', { class: 'suggestion' },
+    h('p', { class: 'head' },
+      h('strong', {}, suggestion.kind === 'draft' ? 'Claude drafted a profile' : 'Claude suggests a change'),
+      h('span', { class: 'muted' }, ` · ${when(suggestion.created_at, true)} · ${suggestion.reason}`)),
+    stale && profile ? h('p', { class: 'small bad' }, 'The profile changed after this was suggested: accepting replaces those changes too, as marked below.') : null,
+    h('pre', { class: 'diff', 'aria-label': 'Changes to the profile' }, lineDiff(now, suggestion.text).map(([mark, line]) =>
+      h('span', { class: mark === '+' ? 'added' : mark === '-' ? 'removed' : 'same' }, `${mark === '+' ? '+ ' : mark === '-' ? '− ' : '  '}${line}\n`))),
+    h('div', { class: 'row' },
+      h('button', { type: 'button', class: 'primary', onclick: () => decideSuggestion(suggestion, 'accept') }, 'Accept'),
+      h('button', { type: 'button', onclick: () => decideSuggestion(suggestion, 'dismiss') }, 'Dismiss')));
 }
 
 // Settings > Summaries: summaries of new videos on or off, and the
@@ -1048,6 +1369,7 @@ const READER_STYLES = [
 const KIND_NAMES = { feed: 'RSS feed', youtube: 'channel feed', sitemap: 'site map (no feed)' };
 const KEYS = [
   ['Ctrl+1 / Ctrl+2', 'Feed / Settings'],
+  ['f / d', 'Following / Discover (the Feed’s tabs)'],
   ['j / k', 'Next / previous item (also ↓ / ↑)'],
   ['Enter / o', 'Open the item: an article, or a video with its summary'],
   ['a', 'Add a link: a video or an article (Enter adds, Esc leaves the field)'],
@@ -1113,6 +1435,8 @@ addEventListener('keydown', (event) => {
     else if (key === '-' && item) react(item, 'dislike');
     else if (key === 'b' && item) askNote(item);
     else if (key === 'a') focusLinkField();
+    else if (key === 'f') setTab('following');
+    else if (key === 'd') setTab('discover');
     else if (key === 'u') { state.show = state.show === 'unread' ? 'all' : 'unread'; render(); }
     else return;
     event.preventDefault();
@@ -1146,6 +1470,11 @@ $('sync').addEventListener('click', () => sync());
 // --- start ----------------------------------------------------------------------------
 
 state.openInApps = loadOpenInApps(storage());
+try {
+  if (storage()?.getItem('feed.tab') === 'discover') state.tab = 'discover';
+} catch {
+  // Following
+}
 
 (async () => {
   try {

@@ -18,6 +18,15 @@ export const MAX_TRANSCRIPTS = 30; // transcripts fetched per sync, newest video
 export const TRANSCRIPT_DAYS = 2; // captions can come hours after the upload: tried this long
 export const SUMMARY_DAYS = 7; // with summaries on, unread videos added this recently get one
 
+// Discover (discover.ts): sources are Following (every item shown) or
+// Discover (a pool, of which the best of each day are shown).
+export const TIERS = ['following', 'discover'] as const;
+export type Tier = (typeof TIERS)[number];
+export const DISCOVER_DAYS = 7; // Discover items not touched are deleted this long after they came
+export const DAY_PICKS = 9; // the day's list: this many by score, then a wildcard
+export const WILDCARD_MIN = 30; // the wildcard scored at least this
+export const DESCRIPTION_CHARS = 1500; // kept of a feed's description, to score an item before its text is there
+
 // How the reader sets articles (Settings > Reader); style.css has the rules.
 export const READER_STYLES = ['editorial', 'modern', 'book', 'system'] as const;
 export const DEFAULT_READER_STYLE = 'editorial';
@@ -135,6 +144,41 @@ CREATE TABLE article_asks (
   error TEXT
 );
 `,
+  `
+-- Discover (discover.ts): sources in two tiers, Discover items scored by
+-- Claude against the interest profile, the profile and Claude's suggestions
+-- for it, and the day's list of picks.
+ALTER TABLE sources ADD COLUMN tier TEXT NOT NULL DEFAULT 'following';  -- following | discover
+ALTER TABLE items ADD COLUMN description TEXT;  -- the feed's description, cut: scored on before the text is there
+ALTER TABLE items ADD COLUMN opened_at INTEGER; -- first opened in the reader
+ALTER TABLE items ADD COLUMN score INTEGER;     -- Discover: 0-100, how much the profile wants it (Claude)
+ALTER TABLE items ADD COLUMN reason TEXT;       -- Discover: why, in one line
+ALTER TABLE items ADD COLUMN fits_profile INTEGER;  -- Discover: 1 within the profile's interests, 0 outside them
+ALTER TABLE items ADD COLUMN scored_at INTEGER;
+ALTER TABLE items ADD COLUMN score_tries INTEGER NOT NULL DEFAULT 0;  -- answers that left it out
+CREATE TABLE profile (
+  id INTEGER PRIMARY KEY CHECK (id = 1),  -- there is one
+  text TEXT NOT NULL,          -- Markdown, plain words: what more of, what less
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE profile_suggestions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,          -- draft (asked for) | update (from reactions)
+  text TEXT NOT NULL,          -- the whole profile suggested
+  reason TEXT NOT NULL,        -- one line
+  base TEXT,                   -- the profile when it was suggested; NULL: none
+  created_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',  -- pending | accepted | dismissed | replaced (by a newer one)
+  decided_at INTEGER
+);
+CREATE TABLE discover_picks (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,  -- in one day's list at most
+  day TEXT NOT NULL,           -- YYYY-MM-DD, in the server's time zone
+  rank INTEGER NOT NULL,       -- 1 to 9 by score, the wildcard after them
+  wildcard INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX discover_picks_day ON discover_picks(day);
+`,
 ];
 
 export const ADDED = 'added'; // the kind of the built-in source of links added by hand
@@ -196,6 +240,44 @@ export interface Source {
   synced_at: number | null;
   error: string | null;
   auto_save: number;
+  tier: Tier;
+}
+
+/** A Discover item to score, with what Claude is given about it. */
+export interface ScoreItem {
+  id: number;
+  kind: string;
+  title: string;
+  source: string;
+  published: number | null;
+  content: string | null; // a cleaned article
+  transcript: Transcript | null;
+  description: string | null;
+}
+
+export interface Profile {
+  text: string;
+  updated_at: number;
+}
+
+export interface Suggestion {
+  id: number;
+  kind: 'draft' | 'update';
+  text: string;
+  reason: string;
+  base: string | null;
+  created_at: number;
+}
+
+/** A reaction as the profile learns from it. */
+export interface KeptReaction {
+  title: string;
+  source_title: string;
+  kind: string;
+  reaction: Reaction | null;
+  saved: number;
+  snapshot: string;
+  reacted_at: number;
 }
 
 export type Reaction = 'like' | 'dislike';
@@ -433,14 +515,20 @@ export class Store {
     return this.query<Source>('SELECT * FROM sources WHERE url = ? OR fetch_url = ? LIMIT 1', [url, url])[0] ?? null;
   }
 
-  addSource(source: NewSource): number {
+  addSource(source: NewSource, tier: Tier = 'following'): number {
     if (this.query('SELECT id FROM sources WHERE fetch_url = ?', [source.fetch_url]).length) {
       throw new FetchError(`${source.title} is already a source`);
     }
     return this.run(
-      'INSERT INTO sources (kind, platform, site, title, url, fetch_url, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [source.kind, source.platform, source.site, source.title, source.url, source.fetch_url, clock.now()],
+      'INSERT INTO sources (kind, platform, site, title, url, fetch_url, added_at, tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [source.kind, source.platform, source.site, source.title, source.url, source.fetch_url, clock.now(), tier],
     ).lastInsertRowid;
+  }
+
+  /** Moves a source to Following or Discover; the built-in Added stays in
+   * Following. False for no such source. */
+  setTier(id: number, tier: Tier): boolean {
+    return this.run(`UPDATE sources SET tier = ? WHERE id = ? AND kind != '${ADDED}'`, [tier, id]).changes > 0;
   }
 
   deleteSource(id: number): void {
@@ -472,9 +560,14 @@ export class Store {
         else if (entry.kind === 'video') state = 'video';
         else if (entry.content && cleanText(entry.content).length >= FULL_TEXT_CHARS) [state, raw, rawIsPage] = ['clean', entry.content, 0];
         else state = 'fetch';
+        // What the feed says about an item whose text comes later (a
+        // video's description, an article's teaser): Discover scores on it
+        // when the text does not come.
+        const described = state === 'video' || state === 'fetch' ? cleanText(entry.description ?? entry.content) : '';
+        const description = described ? Array.from(described).slice(0, DESCRIPTION_CHARS).join('') : null;
         const { lastInsertRowid: id } = this.run(
-          'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [sourceId, entry.key, entry.kind, state, entry.title || entry.url, entry.url, entry.published, clock.now(), raw, rawIsPage],
+          'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [sourceId, entry.key, entry.kind, state, entry.title || entry.url, entry.url, entry.published, clock.now(), raw, rawIsPage, description],
         );
         if (state === 'seen') return;
         added++;
@@ -493,11 +586,13 @@ export class Store {
 
   // A video waits for a summary when it has a transcript and has not failed
   // MAX_ATTEMPTS times since: when the reader asked for one, or with
-  // summaries on, when it is new (unread, added in the last SUMMARY_DAYS) and
-  // has none. In SQL over items i and videos v, with waiting().
+  // summaries on, when it is new (unread, added in the last SUMMARY_DAYS),
+  // has none and is not from a Discover source (those are summarized when
+  // opened or saved). In SQL over items i and videos v, with waiting().
   static WAITING =
     '(v.transcript IS NOT NULL AND v.tries < :tries AND (v.asked_at IS NOT NULL' +
-    ' OR (:auto AND v.summary IS NULL AND i.read_at IS NULL AND i.added_at > :since)))';
+    ' OR (:auto AND v.summary IS NULL AND i.read_at IS NULL AND i.added_at > :since' +
+    " AND i.source_id NOT IN (SELECT id FROM sources WHERE tier = 'discover'))))";
   // Where an item's summary is: waiting, ready, failed, or NULL (none). A
   // video's, over videos v; an article's (asked for when it was added, or
   // made to save it), over article_asks k and article_summaries a.
@@ -519,13 +614,18 @@ export class Store {
     ' s.auto AS save_auto, s.topic AS save_topic, s.path AS save_path';
   static REACTION_JOINS = ' LEFT JOIN saves s ON s.item_id = i.id LEFT JOIN reactions r ON r.item_id = i.id';
 
-  /** The items shown, newest first: by the date they were published, links
-   * added by hand by when they were added. */
+  // An item as a list shows it, over items i and sources so.
+  static LIST_FIELDS =
+    'i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error, i.source_name, i.opened_at,' +
+    ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}`;
+
+  /** The items of Following (the Following sources and Added), newest
+   * first: by the date they were published, links added by hand by when
+   * they were added. Discover items are in the day's lists (picks()). */
   items(): Row[] {
     return this.query(
-      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error, i.source_name,' +
-        ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS} FROM items i JOIN sources so ON so.id = i.source_id` +
-        `${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.state != 'seen'` +
+      `SELECT ${Store.LIST_FIELDS} FROM items i JOIN sources so ON so.id = i.source_id` +
+        `${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.state != 'seen' AND so.tier = 'following'` +
         ` ORDER BY CASE WHEN so.kind = '${ADDED}' THEN i.added_at ELSE COALESCE(i.published, i.added_at) END DESC, i.id DESC`,
       this.waiting(),
     );
@@ -536,7 +636,8 @@ export class Store {
   item(id: number): Row | null {
     const rows = this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.source_name,' +
-        ' i.error, i.content, i.removed, v.transcript, v.transcript_error,' +
+        ' i.error, i.content, i.removed, i.opened_at, i.score, i.reason, (SELECT tier FROM sources WHERE id = i.source_id) AS tier,' +
+        ' v.transcript, v.transcript_error,' +
         ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
         ` COALESCE(v.summary_error, k.error) AS summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
         ` FROM items i${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
@@ -639,9 +740,9 @@ export class Store {
     );
   }
 
-  /** Keeps a video's transcript. A video added by hand then gets its
-   * summary as one asked for in the reader: right away, also with summaries
-   * off. */
+  /** Keeps a video's transcript. A video added by hand, or a Discover video
+   * opened in the reader before it had one, then gets its summary as one
+   * asked for in the reader: right away, also with summaries off. */
   transcriptFetched(id: number, transcript: Transcript): void {
     this.transaction(() => {
       this.run(
@@ -652,7 +753,8 @@ export class Store {
       this.run(
         'UPDATE videos SET asked_at = ?, template_id = NULL, tries = 0, summary_error = NULL' +
           ' WHERE item_id = ? AND summary IS NULL AND asked_at IS NULL' +
-          ` AND item_id IN (SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id WHERE s.kind = '${ADDED}')`,
+          ' AND item_id IN (SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id' +
+          `  WHERE s.kind = '${ADDED}' OR (s.tier = 'discover' AND i.opened_at IS NOT NULL))`,
         [askStamp(), id],
       );
     });
@@ -988,16 +1090,207 @@ export class Store {
         " AND id NOT IN (SELECT item_id FROM saves WHERE state IN ('waiting', 'saving') OR (state = 'failed' AND attempts < ?))",
       [before, MAX_ATTEMPTS],
     ).map((r) => r.id);
+    return this.forget(ids);
+  }
+
+  /** Deletes the Discover items nobody touched (not opened, no 👍 or 👎,
+   * not saved), DISCOVER_DAYS after they came, unless they are in the list
+   * of `today`; read or not. Their seen markers stay, as with prune(). */
+  expire(now: number, today: string): number {
+    const ids = this.query<{ id: number }>(
+      "SELECT i.id FROM items i JOIN sources so ON so.id = i.source_id WHERE so.tier = 'discover' AND i.state != 'seen'" +
+        ' AND i.added_at < ? AND i.opened_at IS NULL AND i.id NOT IN (SELECT item_id FROM reactions)' +
+        ' AND i.id NOT IN (SELECT item_id FROM saves) AND i.id NOT IN (SELECT item_id FROM discover_picks WHERE day = ?)',
+      [now - DISCOVER_DAYS * 86400, today],
+    ).map((r) => r.id);
+    return this.forget(ids);
+  }
+
+  /** Deletes items, keeping a small marker of each, so the entry is not
+   * added again; reactions stay (they are not items'). */
+  private forget(ids: number[]): number {
     this.transaction(() => {
       for (const id of ids) {
-        // A small marker stays, so the entry is not added again.
-        this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL WHERE id = ?", [id]);
-        for (const table of ['videos', 'saves', 'article_summaries', 'article_asks']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
+        this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL, description = NULL WHERE id = ?", [id]);
+        for (const table of ['videos', 'saves', 'article_summaries', 'article_asks', 'discover_picks']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
       }
     });
     for (const id of ids) this.removeImages(id);
     return ids.length;
   }
+
+  // --- Discover (discover.ts): Claude scores the new items of Discover
+  // sources against the profile; each day gets a list of the best, made
+  // once; opening a Discover item asks for its summary.
+
+  /** The reader opened an item: the first time is kept. A Discover item
+   * without a summary then gets one (it gets none by itself). null for no
+   * such item; else whether a summary was asked for. */
+  opened(id: number): { asked: boolean } | null {
+    return this.transaction(() => {
+      const rows = this.query<{ kind: string; tier: string; summary: string | null; summary_state: string | null }>(
+        `SELECT i.kind, so.tier, COALESCE(v.summary, a.summary) AS summary, ${Store.SUMMARY_STATE}` +
+          ` FROM items i JOIN sources so ON so.id = i.source_id${Store.SUMMARY_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
+        { ...this.waiting(), id },
+      );
+      if (!rows.length) return null;
+      this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]);
+      const [item] = rows;
+      if (item.tier !== 'discover' || item.summary || item.summary_state) return { asked: false };
+      return { asked: item.kind === 'video' ? this.askSummary(id, null) : this.askArticleSummary(id, null) };
+    });
+  }
+
+  // Discover items to score: new (added in the last DISCOVER_DAYS), unread,
+  // not scored, and left out of fewer than MAX_ATTEMPTS answers.
+  private static TO_SCORE =
+    "FROM items i JOIN sources so ON so.id = i.source_id WHERE so.tier = 'discover' AND i.state != 'seen'" +
+    ' AND i.score IS NULL AND i.score_tries < ? AND i.read_at IS NULL AND i.added_at > ?';
+
+  /** The newest Discover items to score, with what Claude is given; those
+   * an answer left out before only when `retry` (after a sync). */
+  itemsToScore(limit: number, retry = true): ScoreItem[] {
+    const rows = this.query<Omit<ScoreItem, 'transcript'> & { transcript: string | null }>(
+      'SELECT i.id, i.kind, i.title, i.published, COALESCE(i.source_name, so.title) AS source,' +
+        ' i.content, i.description, (SELECT transcript FROM videos WHERE item_id = i.id) AS transcript' +
+        ` ${Store.TO_SCORE} AND (? OR i.score_tries = 0) ORDER BY i.added_at DESC, COALESCE(i.published, 0) DESC, i.id DESC LIMIT ?`,
+      [MAX_ATTEMPTS, clock.now() - DISCOVER_DAYS * 86400, retry ? 1 : 0, limit],
+    );
+    return rows.map((row) => ({ ...row, transcript: row.transcript ? JSON.parse(row.transcript) : null }));
+  }
+
+  waitingScores(): number {
+    return Number(this.query<{ n: number }>(`SELECT COUNT(*) AS n ${Store.TO_SCORE}`, [MAX_ATTEMPTS, clock.now() - DISCOVER_DAYS * 86400])[0].n);
+  }
+
+  scored(id: number, score: number, reason: string, fits: boolean): void {
+    this.run(
+      "UPDATE items SET score = ?, reason = ?, fits_profile = ?, scored_at = ? WHERE id = ? AND state != 'seen'",
+      [score, reason, fits ? 1 : 0, clock.now(), id],
+    );
+  }
+
+  /** Counts an answer that left these items out; after MAX_ATTEMPTS they
+   * are not scored. */
+  notScored(ids: number[]): void {
+    this.transaction(() => {
+      for (const id of ids) this.run('UPDATE items SET score_tries = score_tries + 1 WHERE id = ?', [id]);
+    });
+  }
+
+  /** Makes the list of `day` when it has none: the DAY_PICKS best scored
+   * Discover items of the last DISCOVER_DAYS that are not read, reacted to,
+   * saved or in an earlier list, then a wildcard (wildcard()). Readable
+   * items only: videos, and articles saved here. Returns how many it
+   * picked; 0 when the day had its list, or nothing is there to pick (then
+   * a later call tries again). */
+  makePicks(day: string, random: () => number = Math.random): number {
+    return this.transaction(() => {
+      if (this.query('SELECT 1 FROM discover_picks WHERE day = ? LIMIT 1', [day]).length) return 0;
+      const candidates = this.query<Candidate>(
+        'SELECT i.id, i.source_id, i.score, i.fits_profile FROM items i JOIN sources so ON so.id = i.source_id' +
+          " WHERE so.tier = 'discover' AND i.state != 'seen' AND i.score IS NOT NULL AND i.added_at > ? AND i.read_at IS NULL" +
+          " AND (i.kind = 'video' OR i.state = 'ready') AND i.id NOT IN (SELECT item_id FROM reactions)" +
+          ' AND i.id NOT IN (SELECT item_id FROM saves) AND i.id NOT IN (SELECT item_id FROM discover_picks)' +
+          ' ORDER BY i.score DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC',
+        [clock.now() - DISCOVER_DAYS * 86400],
+      );
+      const top = candidates.slice(0, DAY_PICKS);
+      const wild = wildcard(candidates.slice(DAY_PICKS), new Set(top.map((c) => c.source_id)), random);
+      const picks = wild ? [...top, wild] : top;
+      picks.forEach((pick, index) => {
+        this.run('INSERT INTO discover_picks (item_id, day, rank, wildcard) VALUES (?, ?, ?, ?)', [pick.id, day, index + 1, pick === wild ? 1 : 0]);
+      });
+      return picks.length;
+    });
+  }
+
+  /** The list of `day`, in its order, with each item's score and reason. */
+  picks(day: string): Row[] {
+    return this.query(
+      `SELECT ${Store.LIST_FIELDS}, p.rank, p.wildcard, i.score, i.reason, i.fits_profile FROM discover_picks p` +
+        ` JOIN items i ON i.id = p.item_id JOIN sources so ON so.id = i.source_id${Store.SUMMARY_JOINS}${Store.REACTION_JOINS}` +
+        " WHERE p.day = :day AND i.state != 'seen' ORDER BY p.rank",
+      { ...this.waiting(), day },
+    );
+  }
+
+  // --- the interest profile, which Discover scores against: written by
+  // hand in Settings, or a suggestion of Claude's that was accepted.
+
+  profile(): Profile | null {
+    return this.query<Profile>('SELECT text, updated_at FROM profile WHERE id = 1')[0] ?? null;
+  }
+
+  /** Keeps the profile; empty text removes it (Discover then scores nothing). */
+  setProfile(text: string): void {
+    if (!text.trim()) this.run('DELETE FROM profile');
+    else this.run('INSERT INTO profile (id, text, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at', [text, clock.now()]);
+  }
+
+  pendingSuggestion(): Suggestion | null {
+    return this.query<Suggestion>("SELECT id, kind, text, reason, base, created_at FROM profile_suggestions WHERE state = 'pending' ORDER BY id DESC LIMIT 1")[0] ?? null;
+  }
+
+  /** Keeps a suggestion for the profile, pending until accepted or
+   * dismissed; one pending before it is replaced. Returns its id. */
+  suggest(kind: Suggestion['kind'], text: string, reason: string): number {
+    return this.transaction(() => {
+      this.run("UPDATE profile_suggestions SET state = 'replaced', decided_at = ? WHERE state = 'pending'", [clock.now()]);
+      return this.run(
+        'INSERT INTO profile_suggestions (kind, text, reason, base, created_at) VALUES (?, ?, ?, ?, ?)',
+        [kind, text, reason, this.profile()?.text ?? null, clock.now()],
+      ).lastInsertRowid;
+    });
+  }
+
+  /** Accepts a pending suggestion (it becomes the profile) or dismisses it.
+   * False when it is not pending. */
+  decideSuggestion(id: number, accept: boolean): boolean {
+    return this.transaction(() => {
+      const [found] = this.query<{ text: string }>("SELECT text FROM profile_suggestions WHERE id = ? AND state = 'pending'", [id]);
+      if (!found) return false;
+      this.run('UPDATE profile_suggestions SET state = ?, decided_at = ? WHERE id = ?', [accept ? 'accepted' : 'dismissed', clock.now(), id]);
+      if (accept) this.setProfile(found.text);
+      return true;
+    });
+  }
+
+  /** Reactions (👍, 👎, saved) made after `since`, the newest first. */
+  reactionsSince(since: number, limit: number): KeptReaction[] {
+    return this.query<KeptReaction>(
+      'SELECT title, source_title, kind, reaction, saved, snapshot, reacted_at FROM reactions WHERE reacted_at > ? ORDER BY reacted_at DESC, item_id DESC LIMIT ?',
+      [since, limit],
+    );
+  }
+
+  countReactionsSince(since: number): number {
+    return Number(this.query<{ n: number }>('SELECT COUNT(*) AS n FROM reactions WHERE reacted_at > ?', [since])[0].n);
+  }
+}
+
+interface Candidate {
+  id: number;
+  source_id: number;
+  score: number;
+  fits_profile: number;
+}
+
+/** The wildcard of a day's list, so Discover does not narrow down to the
+ * profile: at random, one scored at least WILDCARD_MIN from a source not in
+ * the list yet (from any source when there is none), outside the profile
+ * (fits_profile 0); when none is, one of the lowest band of scores (30 to
+ * 49, 50 to 69, 70 to 89, 90 and up). null when none scored enough. */
+export function wildcard(rest: Candidate[], taken: Set<number>, random: () => number): Candidate | null {
+  const enough = rest.filter((c) => c.score >= WILDCARD_MIN);
+  const elsewhere = enough.filter((c) => !taken.has(c.source_id));
+  const pool = elsewhere.length ? elsewhere : enough;
+  if (!pool.length) return null;
+  const outside = pool.filter((c) => c.fits_profile === 0);
+  const band = (c: Candidate) => Math.min(3, Math.floor((c.score - WILDCARD_MIN) / 20));
+  const lowest = Math.min(...pool.map(band));
+  const options = outside.length ? outside : pool.filter((c) => band(c) === lowest);
+  return options[Math.min(options.length - 1, Math.floor(random() * options.length))];
 }
 
 // Asks are ordered by when they came, in microseconds (two asks in the same

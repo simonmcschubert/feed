@@ -30,7 +30,7 @@ function article(content: string | null = null): number {
 test('the data directory is only for its owner, and the schema has a version', () => {
   assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
   assert.equal(fs.statSync(store.images).mode & 0o777, 0o700);
-  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 3);
+  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 4);
 });
 
 test('an article is downloaded, cleaned and saved with its images', () => {

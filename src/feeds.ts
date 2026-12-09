@@ -18,6 +18,7 @@ export interface Entry {
   published: number | null;
   kind: 'article' | 'video';
   content: string | null;
+  description?: string | null; // a video's description (YouTube's media:description)
 }
 
 export interface NewSource {
@@ -175,6 +176,7 @@ export function parseFeed(data: Buffer | string, baseUrl: string): [string, Entr
         published: parseDate(childText(entry, 'published', 'updated')),
         kind: videoId ? 'video' : 'article',
         content: videoId ? null : atomContent(entry, html),
+        description: videoId ? childText(child(entry, 'group') ?? entry, 'description') || null : null,
       });
     }
     if (!title || title === 'Videos' || title === 'Uploads') {

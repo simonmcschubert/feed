@@ -132,9 +132,13 @@ export const gzip = (text: string | Buffer) => zlib.gzipSync(text);
 // what it answers, fail makes it fail as Claude Code does when not logged in,
 // slow makes it wait (and write its pid to pid). It writes its arguments to
 // args, what it was given to prompt, where it ran to cwd and its
-// CLAUDE_CONFIG_DIR to config. Asked with Haiku (a save's topic and tags),
-// it answers topic instead and writes topic-args and topic-prompt. Each call
-// adds its model to calls.
+// CLAUDE_CONFIG_DIR to config. Each call adds its model to calls and its
+// role to roles. The roles other than a summary go by the system prompt
+// (or, for topic, Haiku): topic (a save's topic and tags), score (Discover),
+// draft and suggest (the profile). Each writes <role>-args and
+// <role>-prompt, answers what the file <role> says, else a default (score:
+// every item in the prompt, 95 - 5 × its number, outside the profile when
+// its number is a multiple of 5), and fails with <role>-fail.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -142,22 +146,31 @@ const dir = path.dirname(fs.realpathSync(process.argv[1]));
 const file = (name) => path.join(dir, name);
 const args = process.argv.slice(2);
 const model = args[args.indexOf('--model') + 1];
-const topic = model === 'claude-haiku-5-5';
-fs.writeFileSync(file(topic ? 'topic-args' : 'args'), args.join('\\n') + '\\n');
+const system = args[args.indexOf('--system-prompt') + 1] || '';
+const role = system.startsWith('You score') ? 'score' : system.startsWith('You draft') ? 'draft'
+  : system.startsWith('You keep the interest profile') ? 'suggest' : model === 'claude-haiku-5-5' ? 'topic' : 'summary';
+const named = (name) => (role === 'summary' ? name : role + '-' + name);
+fs.writeFileSync(file(named('args')), args.join('\\n') + '\\n');
 fs.writeFileSync(file('cwd'), process.cwd());
 fs.writeFileSync(file('config'), process.env.CLAUDE_CONFIG_DIR || '');
 const input = [];
 process.stdin.on('data', (c) => input.push(c));
 process.stdin.on('end', () => {
-  fs.writeFileSync(file(topic ? 'topic-prompt' : 'prompt'), Buffer.concat(input));
+  const prompt = Buffer.concat(input);
+  fs.writeFileSync(file(named('prompt')), prompt);
   fs.appendFileSync(file('calls'), model + '\\n');
-  if (fs.existsSync(file('fail'))) {
+  fs.appendFileSync(file('roles'), role + '\\n');
+  if (fs.existsSync(file('fail')) || fs.existsSync(file(role + '-fail'))) {
     console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' }));
     process.exit(1);
   }
-  const text = topic
-    ? (fs.existsSync(file('topic')) ? fs.readFileSync(file('topic'), 'utf8') : '{"topic": "AI", "tags": ["agents"]}')
-    : fs.readFileSync(file('answer'), 'utf8');
+  const given = (name, otherwise) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8') : otherwise());
+  const text = role === 'summary' ? fs.readFileSync(file('answer'), 'utf8')
+    : role === 'topic' ? given('topic', () => '{"topic": "AI", "tags": ["agents"]}')
+    : role === 'score' ? given('score', () => JSON.stringify([...prompt.toString().matchAll(/<item id="(\\d+)">/g)].map(([, n]) =>
+      ({ id: Number(n), score: 95 - 5 * Number(n), reason: 'Reason ' + n, fits_profile: Number(n) % 5 !== 0 }))))
+    : role === 'draft' ? given('draft', () => '## More of\\n- AI agents\\n\\n## Less of\\n- Crypto')
+    : given('suggest', () => JSON.stringify({ profile: '## More of\\n- AI agents\\n- Evals\\n\\n## Less of\\n- Crypto', reason: 'Liked two posts on evals' }));
   const answer = () => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }));
   if (fs.existsSync(file('slow'))) {
     fs.writeFileSync(file('pid'), String(process.pid));

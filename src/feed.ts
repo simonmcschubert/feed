@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { serve, type ServerType } from '@hono/node-server';
 import { createApp } from './app.ts';
 import type { Config } from './config.ts';
+import { Discover } from './discover.ts';
 import { Guard } from './guard.ts';
 import { Links } from './links.ts';
 import { Saver } from './saver.ts';
@@ -19,6 +20,7 @@ export interface Feed {
   syncer: Syncer;
   summarizer: Summarizer;
   saver: Saver;
+  discover: Discover;
   close(): Promise<void>;
 }
 
@@ -37,9 +39,11 @@ export async function start(config: Config, options: StartOptions = {}): Promise
   const summarizer = new Summarizer(store, options.findClaude ?? findClaude, write);
   const saver = new Saver(store, summarizer, { dir: config.knowledgeDir, remote: config.knowledgeRemote }, write);
   summarizer.after = () => saver.wake(); // a video's summary may be what a save waits for
+  const discover = new Discover(store, options.findClaude ?? findClaude, config.knowledgeDir, write);
   const syncer = new Syncer(store, () => {
     summarizer.wake();
     saver.wake(true); // failed saves are tried again once per sync
+    discover.wake(true); // new Discover items are scored; today's list is made
   }, write);
   let guard: Guard | null = null;
   const app = createApp({
@@ -47,6 +51,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     syncer,
     summarizer,
     saver,
+    discover,
     links: new Links(store, summarizer, write),
     guard: () => guard!,
     syncMinutes: config.syncMinutes,
@@ -77,17 +82,20 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     syncer,
     summarizer,
     saver,
+    discover,
     close() {
       closed ??= (async () => {
         syncer.stop();
         summarizer.close();
         saver.close();
+        discover.close();
         await new Promise<void>((resolve) => {
           server.close(() => resolve());
           if ('closeAllConnections' in server) (server as unknown as { closeAllConnections(): void }).closeAllConnections();
         });
         await summarizer.idle();
         await saver.idle();
+        await discover.idle();
         // A sync running now may finish for a few seconds; one that takes
         // longer fails at its next write, and the next start syncs again.
         await Promise.race([syncer.lock.run(() => undefined), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);

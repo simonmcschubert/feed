@@ -5,14 +5,15 @@ import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { IMAGE_TYPES } from './articles.ts';
+import { MAX_PROFILE, type Discover } from './discover.ts';
 import { FetchError } from './fetch.ts';
 import { resolveSource } from './feeds.ts';
 import type { Guard } from './guard.ts';
 import { ValidationError, importData, templateFields } from './importer.ts';
-import { oneLine } from './knowledge.ts';
+import { localDate, oneLine } from './knowledge.ts';
 import { sharedUrl, type Links } from './links.ts';
 import type { Saver } from './saver.ts';
-import { ADDED, KEEP_READ_DAYS, READER_STYLES, REACTIONS, type Reaction, type Store } from './store.ts';
+import { ADDED, DISCOVER_DAYS, KEEP_READ_DAYS, clock, READER_STYLES, REACTIONS, TIERS, type Reaction, type Store, type Tier } from './store.ts';
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
 
@@ -34,6 +35,7 @@ export const STATIC: Record<string, [string, string]> = {
   '/app.mjs': ['app.mjs', 'text/javascript; charset=utf-8'],
   '/markdown.mjs': ['markdown.mjs', 'text/javascript; charset=utf-8'],
   '/links.mjs': ['links.mjs', 'text/javascript; charset=utf-8'],
+  '/diff.mjs': ['diff.mjs', 'text/javascript; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
   '/icon-192.png': ['icon-192.png', 'image/png'],
   '/icon-512.png': ['icon-512.png', 'image/png'],
@@ -46,6 +48,7 @@ export interface Deps {
   syncer: Syncer;
   summarizer: Summarizer;
   saver: Saver;
+  discover: Discover;
   links: Links;
   guard: () => Guard;
   syncMinutes: number;
@@ -67,6 +70,7 @@ async function readJson(c: Context): Promise<Record<string, unknown>> {
 }
 
 const isId = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value);
+const isTier = (value: unknown): value is Tier => (TIERS as readonly unknown[]).includes(value);
 
 /** Whether a request to /share may add its link: a navigation the browser
  * started itself (the phone's share sheet, a bookmark, an address typed:
@@ -82,7 +86,7 @@ export function shareMayAdd(method: string, header: (name: string) => string | u
 }
 
 export function createApp(deps: Deps): Hono {
-  const { store, syncer, summarizer, saver, links } = deps;
+  const { store, syncer, summarizer, saver, discover, links } = deps;
   const appDir = deps.appDir ?? APP_DIR;
   // The page as it was when the server started: a `git pull` changes the
   // files, not this server's code, and a page newer than its server may
@@ -144,13 +148,33 @@ export function createApp(deps: Deps): Hono {
 
   // --- reading
 
+  // Discover: the profile, a suggestion waiting, what Claude does, and
+  // today's list once it is made (GET /api/discover makes it).
+  function discoverState() {
+    const day = localDate(clock.now());
+    return {
+      ...discover.snapshot(),
+      sources: store.sources().filter((s) => s.tier === 'discover').length,
+      profile: store.profile(),
+      suggestion: store.pendingSuggestion(),
+      keepDays: DISCOVER_DAYS,
+      day,
+      picks: store.picks(day),
+    };
+  }
+
   app.get('/api/ping', (c) => c.json({ app: 'feed' }));
+
+  // Today's Discover list: made at the first view of the day, when a sync
+  // has not made it yet.
+  app.get('/api/discover', (c) => c.json(discover.today()));
 
   app.get('/api/state', (c) => {
     const preset = store.defaultTemplate();
     return c.json({
-      sources: store.sources().map(({ id, kind, platform, site, title, url, synced_at, error, auto_save }) => ({ id, kind, platform, site, title, url, synced_at, error, auto_save: auto_save === 1 })),
+      sources: store.sources().map(({ id, kind, platform, site, title, url, synced_at, error, auto_save, tier }) => ({ id, kind, platform, site, title, url, synced_at, error, auto_save: auto_save === 1, tier })),
       items: store.items(),
+      discover: discoverState(),
       dataDir: store.dir,
       keepReadDays: KEEP_READ_DAYS,
       readerStyle: store.readerStyle(),
@@ -178,17 +202,33 @@ export function createApp(deps: Deps): Hono {
 
   app.post('/api/sync', async (c) => c.json(await syncer.run()));
 
+  // {url, tier: "following" (the default) or "discover"}.
   app.post('/api/sources', async (c) => {
-    const address = (await readJson(c)).url;
+    const { url: address, tier = 'following' } = await readJson(c);
     if (typeof address !== 'string' || !address.trim()) throw new ValidationError('Enter an address');
+    if (!isTier(tier)) throw new ValidationError(`tier is one of: ${TIERS.join(', ')}`);
     const found = await resolveSource(address);
     const { id, result } = await syncer.lock.run(async () => {
-      const id = store.addSource(found);
+      const id = store.addSource(found, tier);
       return { id, result: await sync(store, [id]) };
     });
     summarizer.wake();
+    if (tier === 'discover') discover.wake(true); // its first items are scored
     const source = store.source(id)!;
-    return c.json({ source: { id, kind: source.kind, platform: source.platform, site: source.site, title: source.title }, ...result });
+    return c.json({ source: { id, kind: source.kind, platform: source.platform, site: source.site, title: source.title, tier: source.tier }, ...result });
+  });
+
+  // {tier: "following" or "discover"}: moves a source; Added stays in Following.
+  app.post('/api/sources/:id{[0-9]+}/tier', async (c) => {
+    const { tier } = await readJson(c);
+    if (!isTier(tier)) throw new ValidationError(`Expected {tier: ${TIERS.map((t) => `"${t}"`).join(' or ')}}`);
+    const source = store.source(Number(c.req.param('id')));
+    if (!source) return c.json({ error: 'No such source' }, 404);
+    if (source.kind === ADDED) throw new ValidationError('Added holds the links added in the Feed; it stays in Following');
+    store.setTier(source.id, tier);
+    if (tier === 'discover') discover.wake(true);
+    else summarizer.wake(); // its new videos get their summaries
+    return c.json({ ok: true });
   });
 
   app.delete('/api/sources/:id{[0-9]+}', async (c) => {
@@ -205,6 +245,15 @@ export function createApp(deps: Deps): Hono {
     if (typeof read !== 'boolean') throw new ValidationError('Expected {read: true or false}');
     store.markRead([Number(c.req.param('id'))], read);
     return c.json({ ok: true });
+  });
+
+  // The reader opened the item: kept, and a Discover item without a
+  // summary gets one. A POST, as it changes things (and may ask Claude).
+  app.post('/api/items/:id{[0-9]+}/open', (c) => {
+    const opened = store.opened(Number(c.req.param('id')));
+    if (!opened) return c.json({ error: 'No such item' }, 404);
+    if (opened.asked) summarizer.wake();
+    return c.json({ ok: true, ...opened });
   });
 
   app.post('/api/read', async (c) => {
@@ -276,6 +325,7 @@ export function createApp(deps: Deps): Hono {
       throw new ValidationError('Expected {reaction: "like", "dislike" or null}');
     }
     if (!store.setReaction(Number(c.req.param('id')), reaction as Reaction | null)) return c.json({ error: 'No such item' }, 404);
+    discover.wake(); // enough new reactions: Claude suggests a change to the profile
     return c.json({ ok: true });
   });
 
@@ -298,6 +348,7 @@ export function createApp(deps: Deps): Hono {
       }
       saver.wake();
     }
+    discover.wake();
     return c.json({ ok: true, state });
   });
 
@@ -307,6 +358,32 @@ export function createApp(deps: Deps): Hono {
     if (typeof on !== 'boolean') throw new ValidationError('Expected {on: true or false}');
     if (!store.setAutoSave(Number(c.req.param('id')), on)) return c.json({ error: 'No such source' }, 404);
     return c.json({ ok: true });
+  });
+
+  // --- the interest profile of Discover (discover.ts)
+
+  // {text}: the profile as written in Settings; empty removes it.
+  app.post('/api/profile', async (c) => {
+    const { text } = await readJson(c);
+    if (typeof text !== 'string' || text.length > MAX_PROFILE) throw new ValidationError(`The profile is text, up to ${MAX_PROFILE.toLocaleString('en')} characters`);
+    store.setProfile(text.trim());
+    discover.wake(); // the items waiting are scored with it
+    return c.json({ ok: true, profile: store.profile() });
+  });
+
+  // Draft pressed: Claude writes a profile in the background, which comes
+  // back as a suggestion.
+  app.post('/api/profile/draft', (c) => {
+    if (discover.find() === null) return c.json({ error: 'Drafting needs Claude Code, which Feed did not find' }, 409);
+    discover.askDraft();
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/profile/suggestions/:id{[0-9]+}/:decision{accept|dismiss}', (c) => {
+    const accept = c.req.param('decision') === 'accept';
+    if (!store.decideSuggestion(Number(c.req.param('id')), accept)) return c.json({ error: 'No such suggestion waiting' }, 404);
+    if (accept) discover.wake();
+    return c.json({ ok: true, profile: store.profile() });
   });
 
   // --- links added by hand (links.ts)

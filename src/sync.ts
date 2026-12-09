@@ -5,6 +5,7 @@
 import { clean, downloadImages, type Pending } from './articles.ts';
 import { FetchError, decodeHtml, fetchUrl } from './fetch.ts';
 import { MAX_PAGE, fetchEntries, headInfo, pageTitle } from './feeds.ts';
+import { localDate } from './knowledge.ts';
 import { Lock, mapLimit } from './limit.ts';
 import { ADDED, KEEP_READ_DAYS, clock, type Store } from './store.ts';
 import { fetchTranscript } from './transcripts.ts';
@@ -72,6 +73,7 @@ export async function sync(store: Store, sourceIds: number[] | null = null): Pro
 
   const { saved, failed } = await saveArticles(store);
   store.prune(clock.now() - KEEP_READ_DAYS * 86400);
+  store.expire(clock.now(), localDate(clock.now())); // Discover items nobody touched
   return { added, errors, saved, failed };
 }
 
