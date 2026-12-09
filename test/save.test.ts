@@ -424,6 +424,33 @@ describe('Auto-save', () => {
   });
 });
 
+describe('links added by hand', () => {
+  const page = '<html><head><meta property="og:title" content="An added post"><meta property="og:site_name" content="Some Site"></head>' +
+    `<body><article><p>${'The text of a post added by hand. '.repeat(20)}</p></article></body></html>`;
+
+  test('Save right after adding waits for the summary asked for: one summary, the site as source', async () => {
+    web.pages.set('/posts/added', [200, 'text/html', page]);
+    const { id } = await feed.api('POST', '/api/links', { url: `${web.url}/posts/added` });
+    assert.deepEqual(await feed.api('POST', `/api/items/${id}/save`, { note: 'Read later' }), { ok: true, state: 'waiting' });
+    await feed.saved();
+    assert.deepEqual(calls(), [SUMMARY_MODEL, TOPIC_MODEL]);
+    const text = knowledgeFile(bare, `AI/${today()} An added post.md`)!;
+    assert.ok(text.includes('\nkind: article\nsource: "Some Site"\n'), text);
+    assert.ok(text.includes('\n## Summary\n\nA summary, from [0:12] on.\n'));
+    assert.deepEqual(reactions().map((r) => [r.source_title, r.saved]), [['Some Site', 1]]);
+  });
+
+  test('Auto-save on Added saves each link added', async () => {
+    const added = (await feed.api('GET', '/api/state')).sources.find((s: { kind: string }) => s.kind === 'added');
+    await feed.api('POST', `/api/sources/${added.id}/auto-save`, { on: true });
+    web.pages.set('/posts/added', [200, 'text/html', page]);
+    await feed.api('POST', '/api/links', { url: `${web.url}/posts/added` });
+    await feed.saved();
+    assert.equal(knowledgeLog(bare)[0], 'Feed Test: Auto-save "An added post"');
+    assert.deepEqual(calls(), [SUMMARY_MODEL, TOPIC_MODEL]);
+  });
+});
+
 test('the new changes need Feed\'s own page and the owner, as any change', async () => {
   const { Fifth } = await articles();
   const source = (await feed.api('GET', '/api/state')).sources[0];

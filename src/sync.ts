@@ -6,7 +6,7 @@ import { clean, downloadImages, type Pending } from './articles.ts';
 import { FetchError, decodeHtml, fetchUrl } from './fetch.ts';
 import { MAX_PAGE, fetchEntries, headInfo, pageTitle } from './feeds.ts';
 import { Lock, mapLimit } from './limit.ts';
-import { KEEP_READ_DAYS, clock, type Store } from './store.ts';
+import { ADDED, KEEP_READ_DAYS, clock, type Store } from './store.ts';
 import { fetchTranscript } from './transcripts.ts';
 
 const WORKERS = 6;
@@ -25,7 +25,8 @@ export interface SyncResult {
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export async function sync(store: Store, sourceIds: number[] | null = null): Promise<SyncResult> {
-  let sources = store.sources();
+  // Added has no feed: its links come in by hand (links.ts).
+  let sources = store.sources().filter((s) => s.kind !== ADDED);
   if (sourceIds) sources = sources.filter((s) => sourceIds.includes(s.id));
   const results = await mapLimit(sources, WORKERS, async (source) => {
     try {
@@ -79,23 +80,28 @@ export async function saveArticles(store: Store): Promise<{ saved: number; faile
   let saved = 0;
   let failed = 0;
   await mapLimit(store.pending(), CLEANERS, async (item: Pending) => {
-    const raw = store.raw(item.id);
-    if (raw === null) return;
-    let result: { html: string; removed: Record<string, number> };
-    try {
-      result = clean(raw, item);
-    } catch (error) {
-      if (store.cleanupFailed(item.id, `Cleanup failed: ${message(error)}`.slice(0, 500))) failed++;
-      return;
-    }
-    if (!result.html.trim()) {
-      if (store.cleanupFailed(item.id, 'No article text found')) failed++;
-      return;
-    }
-    const { html, images } = await downloadImages(item.id, result.html);
-    if (store.saveArticle(item.id, html, result.removed, images)) saved++;
+    const done = await cleanAndSave(store, item);
+    if (done === 'saved') saved++;
+    else if (done === 'failed') failed++;
   });
   return { saved, failed };
+}
+
+/** Cleans up one article waiting for it and saves it with its images, or
+ * marks it failed. null when it was no longer waiting (done meanwhile, or
+ * its source removed). */
+export async function cleanAndSave(store: Store, item: Pending): Promise<'saved' | 'failed' | null> {
+  const raw = store.raw(item.id);
+  if (raw === null) return null;
+  let result: { html: string; removed: Record<string, number> };
+  try {
+    result = clean(raw, item);
+  } catch (error) {
+    return store.cleanupFailed(item.id, `Cleanup failed: ${message(error)}`.slice(0, 500)) ? 'failed' : null;
+  }
+  if (!result.html.trim()) return store.cleanupFailed(item.id, 'No article text found') ? 'failed' : null;
+  const { html, images } = await downloadImages(item.id, result.html);
+  return store.saveArticle(item.id, html, result.removed, images) ? 'saved' : null;
 }
 
 /** Runs syncs one at a time: on start, every `everyMinutes`, and when asked.

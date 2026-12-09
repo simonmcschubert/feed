@@ -10,8 +10,9 @@ import { resolveSource } from './feeds.ts';
 import type { Guard } from './guard.ts';
 import { ValidationError, importData, templateFields } from './importer.ts';
 import { oneLine } from './knowledge.ts';
+import { sharedUrl, type Links } from './links.ts';
 import type { Saver } from './saver.ts';
-import { KEEP_READ_DAYS, READER_STYLES, REACTIONS, type Reaction, type Store } from './store.ts';
+import { ADDED, KEEP_READ_DAYS, READER_STYLES, REACTIONS, type Reaction, type Store } from './store.ts';
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
 
@@ -45,6 +46,7 @@ export interface Deps {
   syncer: Syncer;
   summarizer: Summarizer;
   saver: Saver;
+  links: Links;
   guard: () => Guard;
   syncMinutes: number;
   appDir?: string;
@@ -66,8 +68,21 @@ async function readJson(c: Context): Promise<Record<string, unknown>> {
 
 const isId = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value);
 
+/** Whether a request to /share may add its link: a navigation the browser
+ * started itself (the phone's share sheet, a bookmark, an address typed:
+ * Sec-Fetch-Site none) or one from Feed's own page, not one another site
+ * started, a prefetch, or a request without these headers. Otherwise the
+ * page shows the link in the Add link field, to be added with Enter. */
+export function shareMayAdd(method: string, header: (name: string) => string | undefined): boolean {
+  const site = header('sec-fetch-site');
+  const mode = header('sec-fetch-mode');
+  const dest = header('sec-fetch-dest');
+  return method === 'GET' && (site === 'none' || site === 'same-origin') && (mode === undefined || mode === 'navigate')
+    && (dest === undefined || dest === 'document') && header('sec-purpose') === undefined && header('purpose') === undefined;
+}
+
 export function createApp(deps: Deps): Hono {
-  const { store, syncer, summarizer, saver } = deps;
+  const { store, syncer, summarizer, saver, links } = deps;
   const appDir = deps.appDir ?? APP_DIR;
   // The page as it was when the server started: a `git pull` changes the
   // files, not this server's code, and a page newer than its server may
@@ -178,7 +193,9 @@ export function createApp(deps: Deps): Hono {
 
   app.delete('/api/sources/:id{[0-9]+}', async (c) => {
     const id = Number(c.req.param('id'));
-    if (!store.source(id)) return c.json({ error: 'No such source' }, 404);
+    const source = store.source(id);
+    if (!source) return c.json({ error: 'No such source' }, 404);
+    if (source.kind === ADDED) throw new ValidationError('Added holds the links added in the Feed; it cannot be removed');
     await syncer.lock.run(() => store.deleteSource(id)); // a running sync would add items to it
     return c.json({ ok: true });
   });
@@ -290,6 +307,35 @@ export function createApp(deps: Deps): Hono {
     if (typeof on !== 'boolean') throw new ValidationError('Expected {on: true or false}');
     if (!store.setAutoSave(Number(c.req.param('id')), on)) return c.json({ error: 'No such source' }, 404);
     return c.json({ ok: true });
+  });
+
+  // --- links added by hand (links.ts)
+
+  // {url}: adds a video or an article to Added, with its transcript or
+  // text, and asks for its summary; or answers with the item that has it.
+  app.post('/api/links', async (c) => {
+    const { url } = await readJson(c);
+    if (typeof url !== 'string') throw new ValidationError('Expected {url: "https://…"}');
+    const added = await links.add(url);
+    const item = store.item(added.id);
+    return c.json({ ...added, kind: item?.kind ?? null, title: item?.title ?? null });
+  });
+
+  // The web app's share target (manifest.webmanifest): a page shared from
+  // another app, with its address in url or, as Android sends it, in text.
+  // Adds it as the Add link field does and opens the page on the item, or
+  // shows the error in the field.
+  app.get('/share', async (c) => {
+    const page = (params: Record<string, string>) => c.redirect(`/#${new URLSearchParams(params)}`, 303);
+    const url = sharedUrl(c.req.query('url'), c.req.query('text'));
+    if (!url) return page({ error: 'No link found in what was shared' });
+    if (!shareMayAdd(c.req.method, (name) => c.req.header(name))) return page({ add: url });
+    try {
+      return page({ item: String((await links.add(url)).id) });
+    } catch (error) {
+      if (!(error instanceof ValidationError || error instanceof FetchError)) throw error;
+      return page({ add: url, error: error.message });
+    }
   });
 
   app.post('/api/import', async (c) => {

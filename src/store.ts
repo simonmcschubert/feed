@@ -119,7 +119,25 @@ CREATE TABLE article_summaries (
   template TEXT NOT NULL
 );
 `,
+  `
+-- Links added by hand (links.ts) go to the built-in source Added (kind
+-- added), which is never synced and cannot be removed.
+INSERT INTO sources (kind, platform, site, title, url, fetch_url, added_at)
+  VALUES ('added', NULL, '', 'Added', '', 'feed:added', CAST(strftime('%s', 'now') AS INTEGER));
+ALTER TABLE items ADD COLUMN source_name TEXT;  -- an added link's channel or site, shown as its source
+ALTER TABLE items ADD COLUMN site TEXT;         -- an added article's host without www., picks the cleanup rules
+ALTER TABLE items ADD COLUMN platform TEXT;     -- an added article's platform: substack | beehiiv | NULL
+CREATE TABLE article_asks (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  asked_at INTEGER NOT NULL,   -- as videos.asked_at: summaries asked for are made first, the last asked first
+  template_id INTEGER,         -- NULL: the default template
+  tries INTEGER NOT NULL DEFAULT 0,  -- failed summaries since it was asked for
+  error TEXT
+);
+`,
 ];
+
+export const ADDED = 'added'; // the kind of the built-in source of links added by hand
 
 export const SNAPSHOT_CHARS = 500; // kept of an item's summary or text with a reaction
 
@@ -231,6 +249,32 @@ export interface VideoToSummarize {
   transcript: Transcript;
   asked_at: number | null;
   template_id: number | null;
+}
+
+/** An article whose summary was asked for (a link added by hand). */
+export interface AskedArticle {
+  id: number;
+  title: string;
+  published: number | null;
+  source: string;
+  content: string; // the cleaned article
+  asked_at: number;
+  template_id: number | null;
+}
+
+export type SummaryJob = (VideoToSummarize & { kind: 'video' }) | (AskedArticle & { kind: 'article' });
+
+/** A link added by hand, as the Added source keeps it. */
+export interface NewLink {
+  key: string; // the same for every form of its address (links.ts)
+  kind: 'article' | 'video';
+  title: string;
+  url: string;
+  published: number | null;
+  source_name: string; // the channel, or the site's name
+  site: string | null;
+  platform: string | null;
+  raw: string | null; // an article's page, waiting for cleanup
 }
 
 type Row = Record<string, unknown>;
@@ -372,8 +416,16 @@ export class Store {
     return this.query<Source>('SELECT * FROM sources WHERE id = ?', [id])[0] ?? null;
   }
 
+  /** The sources by name, the built-in Added last. */
   sources(): Source[] {
-    return this.query<Source>('SELECT * FROM sources ORDER BY title COLLATE NOCASE');
+    return this.query<Source>(`SELECT * FROM sources ORDER BY kind = '${ADDED}', title COLLATE NOCASE`);
+  }
+
+  /** The built-in source of links added by hand. */
+  addedSource(): Source {
+    const found = this.query<Source>(`SELECT * FROM sources WHERE kind = '${ADDED}' ORDER BY id LIMIT 1`)[0];
+    if (!found) throw new Error('The built-in source Added is missing');
+    return found;
   }
 
   /** The source with this page or feed address, if there is one. */
@@ -446,10 +498,16 @@ export class Store {
   static WAITING =
     '(v.transcript IS NOT NULL AND v.tries < :tries AND (v.asked_at IS NOT NULL' +
     ' OR (:auto AND v.summary IS NULL AND i.read_at IS NULL AND i.added_at > :since)))';
-  // Where a video's summary is: waiting, ready, failed, or NULL (none).
+  // Where an item's summary is: waiting, ready, failed, or NULL (none). A
+  // video's, over videos v; an article's (asked for when it was added, or
+  // made to save it), over article_asks k and article_summaries a.
   static SUMMARY_STATE =
-    `CASE WHEN v.item_id IS NULL THEN NULL WHEN ${Store.WAITING} THEN 'waiting'` +
-    " WHEN v.tries >= :tries THEN 'failed' WHEN v.summary IS NOT NULL THEN 'ready' END AS summary_state";
+    `CASE WHEN v.item_id IS NOT NULL THEN CASE WHEN ${Store.WAITING} THEN 'waiting'` +
+    " WHEN v.tries >= :tries THEN 'failed' WHEN v.summary IS NOT NULL THEN 'ready' END" +
+    " WHEN k.item_id IS NOT NULL THEN CASE WHEN k.tries < :tries THEN 'waiting' ELSE 'failed' END" +
+    " WHEN a.item_id IS NOT NULL THEN 'ready' END AS summary_state";
+  static SUMMARY_JOINS =
+    ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id LEFT JOIN article_asks k ON k.item_id = i.id';
 
   private waiting(): Record<string, SQLInputValue> {
     return { tries: MAX_ATTEMPTS, auto: this.summariesOn() ? 1 : 0, since: clock.now() - SUMMARY_DAYS * 86400 };
@@ -461,26 +519,27 @@ export class Store {
     ' s.auto AS save_auto, s.topic AS save_topic, s.path AS save_path';
   static REACTION_JOINS = ' LEFT JOIN saves s ON s.item_id = i.id LEFT JOIN reactions r ON r.item_id = i.id';
 
+  /** The items shown, newest first: by the date they were published, links
+   * added by hand by when they were added. */
   items(): Row[] {
     return this.query(
-      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error,' +
-        ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS} FROM items i LEFT JOIN videos v ON v.item_id = i.id` +
-        `${Store.REACTION_JOINS} WHERE i.state != 'seen'` +
-        ' ORDER BY COALESCE(i.published, i.added_at) DESC, i.id DESC',
+      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error, i.source_name,' +
+        ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS} FROM items i JOIN sources so ON so.id = i.source_id` +
+        `${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.state != 'seen'` +
+        ` ORDER BY CASE WHEN so.kind = '${ADDED}' THEN i.added_at ELSE COALESCE(i.published, i.added_at) END DESC, i.id DESC`,
       this.waiting(),
     );
   }
 
   /** An item with its article, or a video with its transcript and summary;
-   * an article saved to knowledge has a summary too. */
+   * an article added by hand or saved to knowledge has a summary too. */
   item(id: number): Row | null {
     const rows = this.query(
-      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at,' +
+      'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.source_name,' +
         ' i.error, i.content, i.removed, v.transcript, v.transcript_error,' +
         ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
-        ` v.summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
-        ' FROM items i LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
-        `${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
+        ` COALESCE(v.summary_error, k.error) AS summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
+        ` FROM items i${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
       { ...this.waiting(), id },
     );
     if (!rows.length) return null;
@@ -517,10 +576,13 @@ export class Store {
     );
   }
 
-  /** Articles waiting for cleanup, with what the cleanup needs to know. */
-  pending(): { id: number; title: string; url: string; site: string; platform: string | null; page: boolean }[] {
+  /** Articles waiting for cleanup (or the one with this id), with what the
+   * cleanup needs to know: the site and platform pick its rules. */
+  pending(id: number | null = null): { id: number; title: string; url: string; site: string; platform: string | null; page: boolean }[] {
     const rows = this.query<{ id: number; title: string; url: string; site: string; platform: string | null; raw_is_page: number }>(
-      "SELECT i.id, i.title, i.url, i.raw_is_page, s.site, s.platform FROM items i JOIN sources s ON s.id = i.source_id WHERE i.state = 'clean' ORDER BY i.id",
+      'SELECT i.id, i.title, i.url, i.raw_is_page, COALESCE(i.site, s.site) AS site, COALESCE(i.platform, s.platform) AS platform' +
+        " FROM items i JOIN sources s ON s.id = i.source_id WHERE i.state = 'clean' AND (? IS NULL OR i.id = ?) ORDER BY i.id",
+      [id, id],
     );
     return rows.map(({ raw_is_page, ...rest }) => ({ ...rest, page: Boolean(raw_is_page) }));
   }
@@ -577,12 +639,23 @@ export class Store {
     );
   }
 
+  /** Keeps a video's transcript. A video added by hand then gets its
+   * summary as one asked for in the reader: right away, also with summaries
+   * off. */
   transcriptFetched(id: number, transcript: Transcript): void {
-    this.run(
-      "INSERT INTO videos (item_id, transcript) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
-        ' ON CONFLICT (item_id) DO UPDATE SET transcript = excluded.transcript, transcript_error = NULL',
-      [JSON.stringify(transcript), id],
-    );
+    this.transaction(() => {
+      this.run(
+        "INSERT INTO videos (item_id, transcript) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
+          ' ON CONFLICT (item_id) DO UPDATE SET transcript = excluded.transcript, transcript_error = NULL',
+        [JSON.stringify(transcript), id],
+      );
+      this.run(
+        'UPDATE videos SET asked_at = ?, template_id = NULL, tries = 0, summary_error = NULL' +
+          ' WHERE item_id = ? AND summary IS NULL AND asked_at IS NULL' +
+          ` AND item_id IN (SELECT i.id FROM items i JOIN sources s ON s.id = i.source_id WHERE s.kind = '${ADDED}')`,
+        [askStamp(), id],
+      );
+    });
   }
 
   transcriptFailed(id: number, error: string): void {
@@ -594,23 +667,33 @@ export class Store {
     );
   }
 
-  /** The video to summarize next, with what the summary needs: those asked
-   * for in the reader first, the last asked first, then the newest. */
-  nextSummary(): VideoToSummarize | null {
-    const rows = this.query<Omit<VideoToSummarize, 'transcript'> & { transcript: string }>(
-      'SELECT i.id, i.title, i.published, s.title AS channel, v.transcript, v.asked_at, v.template_id' +
+  /** The item to summarize next, with what the summary needs: those asked
+   * for (in the reader, or by adding a link) first, the last asked first,
+   * then the newest videos. */
+  nextSummary(): SummaryJob | null {
+    const videos = this.query<Omit<VideoToSummarize, 'transcript'> & { transcript: string }>(
+      'SELECT i.id, i.title, i.published, COALESCE(i.source_name, s.title) AS channel, v.transcript, v.asked_at, v.template_id' +
         ' FROM items i JOIN videos v ON v.item_id = i.id JOIN sources s ON s.id = i.source_id' +
         ` WHERE i.state = 'video' AND ${Store.WAITING}` +
         ' ORDER BY v.asked_at IS NULL, v.asked_at DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT 1',
       this.waiting(),
     );
-    if (!rows.length) return null;
-    return { ...rows[0], transcript: JSON.parse(rows[0].transcript) };
+    const articles = this.query<AskedArticle>(
+      'SELECT i.id, i.title, i.published, COALESCE(i.source_name, s.title) AS source, i.content, k.asked_at, k.template_id' +
+        ' FROM article_asks k JOIN items i ON i.id = k.item_id JOIN sources s ON s.id = i.source_id' +
+        " WHERE i.state = 'ready' AND i.content IS NOT NULL AND k.tries < ? ORDER BY k.asked_at DESC, i.id DESC LIMIT 1",
+      [MAX_ATTEMPTS],
+    );
+    const [video] = videos;
+    const [article] = articles;
+    if (article && (!video || video.asked_at === null || article.asked_at > video.asked_at)) return { ...article, kind: 'article' };
+    return video ? { ...video, transcript: JSON.parse(video.transcript), kind: 'video' } : null;
   }
 
   waitingSummaries(): number {
-    const sql = `SELECT COUNT(*) AS n FROM items i JOIN videos v ON v.item_id = i.id WHERE i.state = 'video' AND ${Store.WAITING}`;
-    return Number(this.query<{ n: number }>(sql, this.waiting())[0].n);
+    const videos = `SELECT COUNT(*) AS n FROM items i JOIN videos v ON v.item_id = i.id WHERE i.state = 'video' AND ${Store.WAITING}`;
+    const articles = "SELECT COUNT(*) AS n FROM article_asks k JOIN items i ON i.id = k.item_id WHERE i.state = 'ready' AND k.tries < ?";
+    return Number(this.query<{ n: number }>(videos, this.waiting())[0].n) + Number(this.query<{ n: number }>(articles, [MAX_ATTEMPTS])[0].n);
   }
 
   /** Asks for a summary that follows a template (null: the default). False
@@ -645,6 +728,35 @@ export class Store {
     );
   }
 
+  // --- articles' summaries: asked for when a link is added (links.ts), made
+  // by the summarizer as videos' are; Save makes one when there is none
+  // (saver.ts).
+
+  /** Asks for an article's summary (template null: the default). False for
+   * anything but an article saved here. */
+  askArticleSummary(id: number, templateId: number | null): boolean {
+    return this.run(
+      "INSERT INTO article_asks (item_id, asked_at, template_id) SELECT id, ?, ? FROM items WHERE id = ? AND kind = 'article' AND state = 'ready'" +
+        ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = excluded.template_id, tries = 0, error = NULL',
+      [askStamp(), templateId, id],
+    ).changes > 0;
+  }
+
+  /** Saves the summary made for the ask at `askedAt`; an ask that came
+   * while it was made stays. */
+  articleSummaryAnswered(id: number, askedAt: number, summary: string, template: string): void {
+    this.transaction(() => {
+      this.articleSummaryMade(id, summary, template);
+      this.run('DELETE FROM article_asks WHERE item_id = ? AND asked_at = ?', [id, askedAt]);
+    });
+  }
+
+  /** Counts a failed summary of an article; after MAX_ATTEMPTS it waits no
+   * more. Not counted when it was asked for again in the meantime. */
+  articleSummaryFailed(id: number, askedAt: number, error: string): void {
+    this.run('UPDATE article_asks SET error = ?, tries = tries + 1 WHERE item_id = ? AND asked_at = ?', [error, id, askedAt]);
+  }
+
   // --- reactions and saves: 👍 and 👎 are kept in reactions, with what is
   // needed to learn from them after the item is deleted. Save keeps the item
   // in the knowledge repo (saver.ts) and counts as 👍.
@@ -659,7 +771,7 @@ export class Store {
       id: number; key: string; source_id: number; source_title: string; title: string; url: string; kind: string;
       content: string | null; summary: string | null; transcript: string | null;
     }>(
-      'SELECT i.id, i.key, i.source_id, so.title AS source_title, i.title, i.url, i.kind, i.content,' +
+      'SELECT i.id, i.key, i.source_id, COALESCE(i.source_name, so.title) AS source_title, i.title, i.url, i.kind, i.content,' +
         ' COALESCE(v.summary, a.summary) AS summary, v.transcript FROM items i JOIN sources so ON so.id = i.source_id' +
         ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
         " WHERE i.id = ? AND i.state != 'seen'",
@@ -733,12 +845,11 @@ export class Store {
   /** Everything saving an item needs; null when it is no longer to be saved. */
   saveJob(id: number): SaveJob | null {
     const rows = this.query<Record<string, unknown>>(
-      'SELECT i.id, i.kind, i.state, i.title, i.url, i.published, i.added_at, so.title AS source, i.content,' +
+      'SELECT i.id, i.kind, i.state, i.title, i.url, i.published, i.added_at, COALESCE(i.source_name, so.title) AS source, i.content,' +
         ' v.transcript, v.transcript_error, v.first_failed, COALESCE(v.summary, a.summary) AS summary,' +
-        ` COALESCE(v.summary_template, a.template) AS summary_template, ${Store.SUMMARY_STATE}, v.summary_error,` +
+        ` COALESCE(v.summary_template, a.template) AS summary_template, ${Store.SUMMARY_STATE}, COALESCE(v.summary_error, k.error) AS summary_error,` +
         ' s.state AS save_state, s.auto, s.note, s.attempts, s.asked_at, s.saved_on, s.topic, s.tags, s.path' +
-        ' FROM saves s JOIN items i ON i.id = s.item_id JOIN sources so ON so.id = i.source_id' +
-        ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
+        ` FROM saves s JOIN items i ON i.id = s.item_id JOIN sources so ON so.id = i.source_id${Store.SUMMARY_JOINS}` +
         " WHERE s.item_id = :id AND i.state != 'seen'",
       { ...this.waiting(), id },
     );
@@ -780,12 +891,47 @@ export class Store {
     });
   }
 
+  /** Keeps an article's summary; an ask for one that failed is over. */
   articleSummaryMade(id: number, summary: string, template: string): void {
     this.run(
-      'INSERT INTO article_summaries (item_id, summary, template) VALUES (?, ?, ?)' +
+      "INSERT INTO article_summaries (item_id, summary, template) SELECT id, ?, ? FROM items WHERE id = ? AND state != 'seen'" +
         ' ON CONFLICT (item_id) DO UPDATE SET summary = excluded.summary, template = excluded.template',
-      [id, summary, template],
+      [summary, template, id],
     );
+    this.run('DELETE FROM article_asks WHERE item_id = ? AND tries >= ?', [id, MAX_ATTEMPTS]);
+  }
+
+  // --- links added by hand (links.ts), in the built-in source Added
+
+  /** The items shown of a kind whose address contains `part` (any case):
+   * links.ts picks those with the same address. */
+  itemsAt(kind: string, part: string): { id: number; url: string }[] {
+    return this.query("SELECT id, url FROM items WHERE kind = ? AND state != 'seen' AND instr(lower(url), ?) > 0 ORDER BY id", [kind, part.toLowerCase()]);
+  }
+
+  /** Adds a link to Added, a video waiting for its transcript or an
+   * article waiting for cleanup; returns its id. With Auto-save on for
+   * Added, it is saved once it has its summary. */
+  addLink(link: NewLink): number {
+    return this.transaction(() => {
+      const source = this.addedSource();
+      // Deleted after it was read (prune): its marker gives way.
+      this.run("DELETE FROM items WHERE source_id = ? AND key = ? AND state = 'seen'", [source.id, link.key]);
+      const { lastInsertRowid: id } = this.run(
+        'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page, source_name, site, platform)' +
+          ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [source.id, link.key, link.kind, link.kind === 'video' ? 'video' : 'clean', link.title || link.url, link.url, link.published,
+          clock.now(), link.kind === 'video' ? null : link.raw, link.kind === 'video' ? null : 1, link.source_name, link.site, link.platform],
+      );
+      if (source.auto_save === 1) this.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'waiting', 1, ?)", [id, clock.now()]);
+      return id;
+    });
+  }
+
+  /** Deletes an item outright (a link that could not be added). */
+  removeItem(id: number): void {
+    this.run('DELETE FROM items WHERE id = ?', [id]);
+    this.removeImages(id);
   }
 
   removeImages(id: number): void {
@@ -805,7 +951,7 @@ export class Store {
       for (const id of ids) {
         // A small marker stays, so the entry is not added again.
         this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL WHERE id = ?", [id]);
-        for (const table of ['videos', 'saves', 'article_summaries']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
+        for (const table of ['videos', 'saves', 'article_summaries', 'article_asks']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
       }
     });
     for (const id of ids) this.removeImages(id);

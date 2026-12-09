@@ -30,7 +30,7 @@ function article(content: string | null = null): number {
 test('the data directory is only for its owner, and the schema has a version', () => {
   assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
   assert.equal(fs.statSync(store.images).mode & 0o777, 0o700);
-  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 2);
+  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 3);
 });
 
 test('an article is downloaded, cleaned and saved with its images', () => {
@@ -90,6 +90,22 @@ test('the captions and paragraphs of a transcript', () => {
   assert.equal(captionTrack(answer([de, en, asr], 1)), en);
   assert.equal(captionTrack(answer([de, asr])), asr);
   assert.equal(captionTrack(answer([de, en], 7)), de);
+  // A video YouTube dubbed: each dub has its own auto-generated captions, and
+  // the default audio track, its own, says its language (as in December 2026).
+  const dubbed = (tracks: object[]) => ({
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: tracks,
+        audioTracks: ['ar.10', 'de-DE.10', 'en-US.4', 'es-US.10'].map((audioTrackId) => ({ audioTrackId, captionTrackIndices: [1, 0, 2] })),
+        defaultAudioTrackIndex: 2,
+      },
+    },
+  });
+  const arAsr = { languageCode: 'ar', kind: 'asr' };
+  const deAsr = { languageCode: 'de', kind: 'asr' };
+  assert.equal(captionTrack(dubbed([arAsr, deAsr, asr])), asr);
+  const enGb = { languageCode: 'en-GB' }; // written captions win over auto-generated ones
+  assert.equal(captionTrack(dubbed([arAsr, asr, enGb])), enGb);
   assert.equal(captionTrack({ playabilityStatus: { status: 'OK' } }), null);
   assert.equal(captionTrack(answer([])), null);
   // Without full stops, a paragraph ends after twice PARAGRAPH_SECONDS.

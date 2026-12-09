@@ -5,9 +5,10 @@ site with an RSS feed, in one list. Articles are saved with their images and
 read here in a quiet reader, without ads, embeds or header images. Videos
 open here with their transcript and, with
 [Claude Code](https://claude.com/claude-code), a summary that follows a
-template of one's own. Each item can get a 👍 or 👎, and **Save** files it,
-with a summary and its whole text, into the private
-[knowledge](https://github.com/simonmcschubert/knowledge) repo.
+template of one's own. A single video or article can be added by hand, or
+shared from a phone, and is summarized at once. Each item can get a 👍 or
+👎, and **Save** files it, with a summary and its whole text, into the
+private [knowledge](https://github.com/simonmcschubert/knowledge) repo.
 
 Feed runs all the time on a home server (minis-1) and is opened over
 [Tailscale](https://tailscale.com/), from the Omarchy laptop or any other
@@ -122,6 +123,8 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 - **Feed**: new items from all sources, newest first. **Unread** and **All**
   switch what is shown; the menu next to them shows one source. Items stay
   unread until marked read.
+- **Add a link**, at the top of the Feed: adds one video or article (see
+  [Add a link](#add-a-link)).
 - **Reader**: opens an article. It shows what was removed (for example
   "Removed: 1 ad, 1 promotion, 6 embeds"). **Open original** opens the
   article in a new tab. A video opens with its summary and its transcript
@@ -142,12 +145,14 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 
 Feed follows the device's light or dark mode: Tokyo Night, Omarchy's default
 theme, when dark, and a light palette after it otherwise. On a phone, the
-browser's "Add to Home Screen" makes it an app.
+browser's "Add to Home Screen" makes it an app, which can then receive
+shared links (see [From a phone](#from-a-phone)).
 
 | Key | |
 | --- | --- |
 | `Ctrl+1` / `Ctrl+2` | Feed / Settings |
 | `j` / `k` (or `↓` / `↑`) | Next / previous item |
+| `a` | Add a link: `Enter` adds it, `Esc` leaves the field (also in the reader) |
 | `Enter` or `o` | Open the item in the reader: an article, or a video with its summary |
 | `m` | Mark read or unread (also in the reader) |
 | `+` / `-` | 👍 / 👎, or take it back (also in the reader) |
@@ -168,6 +173,57 @@ Each view also exists in the other scheme: [Feed, dark](docs/feed-dark.png),
 [article, dark](docs/reader-article-dark.png),
 [video, light](docs/reader-video-light.png),
 [Settings, dark](docs/settings-dark.png).
+
+## Add a link
+
+For one video or article, without following where it comes from: `a` (or a
+click) goes to **Add a link** at the top of the Feed. Paste the address and
+press `Enter`; `Esc` leaves the field. The field shows progress and, when
+the link cannot be added, why. The new item is then selected, and `Enter`
+opens it in the reader.
+
+- **A YouTube video**, in any form (`youtube.com/watch?v=…`, `youtu.be/…`,
+  `/shorts/…`, `/live/…`, `m.youtube.com`, with or without a time): Feed
+  reads its title, channel and date, and fetches its transcript at once. A
+  video without captions yet stays in Feed with the reason and can be
+  watched; the syncs of the next two days try again.
+- **An article**, any other web page: Feed downloads it and cleans it up as
+  a sync does, and saves its text and images. The source shown is the
+  site's name, else its address.
+
+Claude then summarizes the link with the default template, before any other
+summary, and also when summaries are off in Settings. Each summary counts
+toward the limits of the Claude subscription, as all summaries do (see
+[Videos](#videos-transcripts-and-summaries)).
+
+A link already in Feed, from a source or added before, is not added again:
+Feed selects the item that has it. Two YouTube links are the same when they
+name the same video; two article links when they match without `www.`, the
+part after `#` and tracking parameters (`utm_…`, `fbclid` and the like).
+Nothing is added for a page that cannot be reached, is not a web page, has
+no article text, or is on a local or private address.
+
+Added links belong to the built-in source **Added**. It is in the source
+menu, never syncs and cannot be removed; **Auto-save** works for it as for
+any source. Its items are sorted by when they were added, and stay unread
+until marked read.
+
+![Feed with the Add link field; the two items on top were added by hand](docs/add-link-light.png)
+
+![Reader, an article added by hand, with its summary](docs/reader-link-dark.png)
+
+Also: [Feed, dark](docs/add-link-dark.png),
+[added article, light](docs/reader-link-light.png).
+
+### From a phone
+
+Installed from the browser (Chrome on Android: menu › **Add to Home
+Screen** or **Install app**), Feed is in the phone's share menu. Sharing a
+video from the YouTube app or a page from the browser to Feed adds the link
+and opens it; Feed takes the first `http` or `https` address in what is
+shared. If the browser does not say that the share came from the phone
+itself, Feed only puts the link in the field, and `Enter` adds it. iPhones
+do not offer web apps in the share menu.
 
 ## Sources
 
@@ -197,7 +253,9 @@ kept.
 
 During a sync, Feed fetches the transcript of each new video from its
 captions on YouTube: those YouTube's player picks for the video's own
-language, else the auto-generated ones. It asks YouTube the way its Android
+language, else the auto-generated ones. For a video YouTube dubbed into other
+languages, each dub has its own auto-generated captions; Feed takes those in
+the language of the video's own audio. It asks YouTube the way its Android
 app does, as the web player's captions now need a token. Captions can come
 hours after an upload, so a video without them is tried again at each sync
 for two days. A video with no captions at all (some music, for example) has
@@ -209,7 +267,8 @@ looks for `claude` on the `PATH` and in `~/.local/bin`). Turn them on in
 Settings › Summaries: after each sync, Claude (Opus 5.5) summarizes the
 unread videos of the last week, one at a time, on the server. A video opened
 in the reader can be summarized, or summarized again, with any template,
-read or not (`s`).
+read or not (`s`). Links added by hand are summarized also when summaries
+are off (see [Add a link](#add-a-link)).
 
 A template says what a summary is to say, in plain words. Feed starts with
 three:
@@ -321,9 +380,10 @@ reaction stays.
 ## Data
 
 `~/.local/state/feed/`, in a directory only the owner can open: `feed.db`
-(SQLite: sources, items, the cleaned articles, the transcripts and summaries
-of videos, the summaries of saved articles, reactions, saves, the templates
-and the settings), `images/`, and `knowledge/`, the clone of the knowledge
+(SQLite: sources, including the built-in Added, items, the cleaned articles,
+the transcripts and summaries of videos, the summaries of saved and added
+articles, reactions, saves, the templates and the settings), `images/`, and
+`knowledge/`, the clone of the knowledge
 repo. The server logs to
 the journal (`journalctl --user -u feed`). The Links switch is kept in each
 browser.
@@ -342,9 +402,16 @@ requests from the tailnet over HTTPS. It answers a request only when:
   `Sec-Fetch-Site` when sent), so a website open in the browser cannot
   change anything.
 
+Adding a link (`POST /api/links`) is a change like any other. `/share`, where
+a phone sends what is shared, is a page another website could also send the
+browser to, so it adds the link only when the browser says the visit was
+not started by a website: `Sec-Fetch-Site` `none` (the share menu, the
+address bar) or `same-origin`, for a page load that is not a prefetch.
+Otherwise it only puts the link in the field, for `Enter` to add.
+
 The page may load only its own scripts, styles, fonts and images (Content
-Security Policy). Feeds and articles may only point the server at public
-addresses, not at the local network or the tailnet. Saved articles keep
+Security Policy). Feeds, articles and added links may only point the server
+at public addresses, not at the local network or the tailnet. Saved articles keep
 only plain text tags, links and images; images are checked to be pictures
 (JPEG, PNG, GIF, WebP or AVIF) before they are saved.
 
@@ -386,7 +453,8 @@ src/
 ├── fetch.ts        # downloads only from public addresses
 ├── articles.ts     # cleanup and the article's images
 ├── transcripts.ts  # YouTube captions, as its Android app asks for them
-├── summarizer.ts   # claude -p, one video at a time
+├── links.ts        # Add a link and /share: addresses, videos, articles
+├── summarizer.ts   # claude -p, one video or added article at a time
 ├── saver.ts        # Save: summary, topic and tags, then git pull, commit, push
 ├── knowledge.ts    # the knowledge repo's file format; article HTML to Markdown
 ├── process.ts      # runs claude and git, with a time limit, never through a shell

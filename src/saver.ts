@@ -197,6 +197,9 @@ export class Saver {
       return false;
     }
     if (job.state === 'failed') throw new SaveError('The article could not be downloaded', true);
+    // An article added by hand waits for the summary asked for then; one
+    // that failed is made here.
+    if (job.summary_state === 'waiting') return false;
     return job.state === 'ready' && job.content !== null; // otherwise saved during a sync
   }
 

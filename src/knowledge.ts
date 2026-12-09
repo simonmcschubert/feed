@@ -9,8 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { clockTime } from './summarizer.ts';
-import type { Transcript } from './transcripts.ts';
+import { clockTime, type Transcript } from './transcripts.ts';
 
 export const OTHER_TOPIC = 'Other'; // where an item goes when no topic fits
 export const MAX_TAGS = 6;
