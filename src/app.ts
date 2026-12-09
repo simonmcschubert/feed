@@ -77,8 +77,8 @@ export function shareMayAdd(method: string, header: (name: string) => string | u
   const site = header('sec-fetch-site');
   const mode = header('sec-fetch-mode');
   const dest = header('sec-fetch-dest');
-  return method === 'GET' && (site === 'none' || site === 'same-origin') && (mode === undefined || mode === 'navigate')
-    && (dest === undefined || dest === 'document') && header('sec-purpose') === undefined && header('purpose') === undefined;
+  return method === 'GET' && (site === 'none' || site === 'same-origin') && mode === 'navigate' && dest === 'document'
+    && header('sec-purpose') === undefined && header('purpose') === undefined;
 }
 
 export function createApp(deps: Deps): Hono {

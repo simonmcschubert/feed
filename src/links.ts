@@ -110,17 +110,22 @@ function webAddress(value: string): string | null {
   }
 }
 
-/** The item already in Feed, in any source, with the same address. */
+/** The item already in Feed, in any source, with the same address: the
+ * very address first, else one that is the same under the rules of the
+ * item's platform (that of the source it was followed in; Substack's share
+ * parameters are tracking there). */
 export function existingItem(store: Store, link: Link): number | null {
   if (link.video) return store.itemsAt('video', link.video).find((item) => videoId(item.url) === link.video)?.id ?? null;
   const host = new URL(link.url).hostname.toLowerCase().replace(/^www\./, '');
-  return store.itemsAt('article', host).find((item) => {
+  const items = store.itemsAt('article', host);
+  const same = (item: { url: string; platform: string | null }) => {
     try {
-      return linkKey(item.url, item.platform) === link.key;
+      return linkKey(item.url, item.platform) === linkKey(link.url, item.platform);
     } catch {
       return false;
     }
-  })?.id ?? null;
+  };
+  return (items.find((item) => item.url === link.url) ?? items.find(same))?.id ?? null;
 }
 
 // --- videos ------------------------------------------------------------------
@@ -250,17 +255,17 @@ export class Links {
   }
 
   /** An item that was there: asked for again, it gets a summary when it
-   * has none. A video without captions is asked for when they come, and
-   * they are fetched again now. */
+   * has none, unless one is asked for already (that ask and its template
+   * stay). A video waiting only because summaries are on is asked for; one
+   * without captions is asked for when they come, and they are fetched
+   * again now. An article still downloading gets its summary once ready. */
   private async existing(id: number): Promise<Added> {
     const item = this.store.item(id);
-    if (item && !item.summary && item.summary_state !== 'waiting') {
-      if (item.kind === 'video' && !item.transcript) {
-        this.store.askSummaryWithCaptions(id);
-        await this.fetchTranscript(id, item.url as string);
-      } else if (item.kind === 'video') {
-        this.store.askSummary(id, null);
-      } else {
+    if (item && !item.summary) {
+      if (item.kind === 'video') {
+        this.store.askSummaryUnlessAsked(id);
+        if (!item.transcript) await this.fetchTranscript(id, item.url as string);
+      } else if (item.summary_state !== 'waiting') {
         this.store.askArticleSummary(id, null);
       }
       this.summarizer.wake();
@@ -300,19 +305,17 @@ export class Links {
       const found = existingItem(this.store, final);
       return found !== null ? this.existing(found) : this.addVideo(final);
     }
-    const type = page.contentType.split(';')[0].trim().toLowerCase();
-    const html = !type || PAGE_TYPES.has(type) ? decodeHtml(page.body, page.contentType) : '';
-    const platform = platformOf(html);
-    // Compared without its platform's tracking parameters, too.
-    const found = existingItem(this.store, { ...final, key: linkKey(final.url, platform) });
+    const found = existingItem(this.store, final);
     if (found !== null) return this.existing(found);
+    const type = page.contentType.split(';')[0].trim().toLowerCase();
     if (type && !PAGE_TYPES.has(type)) throw new FetchError(`Not a web page (${type}): ${page.url}`);
+    const html = decodeHtml(page.body, page.contentType);
     const head = headInfo(html);
     // Its summary is asked for with it; made once it is cleaned up, here or,
     // after a restart, by the next sync.
     const id = this.store.addLink({
-      key: linkKey(final.url, platform), kind: 'article', title: pageTitle(head) || page.url, url: page.url, published: articleDate(head, html),
-      source_name: cleanText(head.meta['og:site_name']) || siteOf(page.url), site: siteOf(page.url), platform, raw: html,
+      key: final.key, kind: 'article', title: pageTitle(head) || page.url, url: page.url, published: articleDate(head, html),
+      source_name: cleanText(head.meta['og:site_name']) || siteOf(page.url), site: siteOf(page.url), platform: platformOf(html), raw: html,
     });
     // Cleaned up and saved with its images, as a sync does it.
     const [pending] = this.store.pending(id);

@@ -662,7 +662,7 @@ export class Store {
     this.run(
       "INSERT INTO videos (item_id, transcript_error, first_failed) SELECT id, ?, ? FROM items WHERE id = ? AND state = 'video'" +
         ' ON CONFLICT (item_id) DO UPDATE SET transcript_error = excluded.transcript_error,' +
-        ' first_failed = COALESCE(videos.first_failed, excluded.first_failed)',
+        ' first_failed = COALESCE(videos.first_failed, excluded.first_failed) WHERE videos.transcript IS NULL',
       [error, clock.now(), id],
     );
   }
@@ -706,12 +706,14 @@ export class Store {
     ).changes > 0;
   }
 
-  /** Asks for a video's summary (the default template) once it has its
-   * transcript: a link added again before YouTube had captions for it. */
-  askSummaryWithCaptions(id: number): boolean {
+  /** Asks for a video's summary (the default template), unless one is
+   * asked for already: that ask and its template stay. Without a transcript,
+   * it is made once the transcript comes. A link added again. */
+  askSummaryUnlessAsked(id: number): boolean {
     return this.run(
       "INSERT INTO videos (item_id, asked_at) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
-        ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = NULL, tries = 0, summary_error = NULL',
+        ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = NULL, tries = 0, summary_error = NULL' +
+        ' WHERE videos.asked_at IS NULL AND videos.summary IS NULL',
       [askStamp(), id],
     ).changes > 0;
   }
@@ -742,11 +744,12 @@ export class Store {
   // by the summarizer as videos' are; Save makes one when there is none
   // (saver.ts).
 
-  /** Asks for an article's summary (template null: the default). False for
-   * anything but an article saved here. */
+  /** Asks for an article's summary (template null: the default), made once
+   * it is saved here: also for one still being downloaded or cleaned up.
+   * False for anything else. */
   askArticleSummary(id: number, templateId: number | null): boolean {
     return this.run(
-      "INSERT INTO article_asks (item_id, asked_at, template_id) SELECT id, ?, ? FROM items WHERE id = ? AND kind = 'article' AND state = 'ready'" +
+      "INSERT INTO article_asks (item_id, asked_at, template_id) SELECT id, ?, ? FROM items WHERE id = ? AND kind = 'article' AND state IN ('fetch', 'clean', 'ready')" +
         ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = excluded.template_id, tries = 0, error = NULL',
       [askStamp(), templateId, id],
     ).changes > 0;
@@ -913,11 +916,12 @@ export class Store {
 
   // --- links added by hand (links.ts), in the built-in source Added
 
-  /** The items shown of a kind whose address contains `part` (any case):
-   * links.ts picks those with the same address. */
+  /** The items shown of a kind whose address contains `part` (any case),
+   * with the platform of the source they were followed in (none for links
+   * added by hand): links.ts picks those with the same address. */
   itemsAt(kind: string, part: string): { id: number; url: string; platform: string | null }[] {
     return this.query(
-      'SELECT i.id, i.url, COALESCE(i.platform, s.platform) AS platform FROM items i JOIN sources s ON s.id = i.source_id' +
+      `SELECT i.id, i.url, CASE WHEN s.kind = '${ADDED}' THEN NULL ELSE s.platform END AS platform FROM items i JOIN sources s ON s.id = i.source_id` +
         " WHERE i.kind = ? AND i.state != 'seen' AND instr(lower(i.url), ?) > 0 ORDER BY i.id",
       [kind, part.toLowerCase()],
     );

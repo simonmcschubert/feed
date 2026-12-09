@@ -142,6 +142,38 @@ test('an added article has its summary asked for with it, made once it is cleane
   assert.deepEqual([store.nextSummary()?.id, store.nextSummary()?.kind], [id, 'article']);
 });
 
+test('a link added again: an article still downloading, a video in the automatic queue, captions that came meanwhile', () => {
+  // An article still downloading gets its summary once it is saved.
+  const page = article();
+  assert.equal(store.item(page)!.state, 'fetch');
+  assert.ok(store.askArticleSummary(page, null));
+  assert.equal(store.nextSummary(), null);
+  store.pageFetched(page, 'https://example.com/one', '<p>Page</p>');
+  assert.ok(store.saveArticle(page, '<p>Clean</p>', {}, new Map()));
+  assert.deepEqual([store.nextSummary()?.id, store.nextSummary()?.kind], [page, 'article']);
+  // A video waiting only because summaries are on is asked for, and stays
+  // waiting when they are switched off; an ask already there keeps its template.
+  const video = store.addEntries(sourceId, [{ key: 'v', title: 'V', url: 'https://www.youtube.com/watch?v=abcdefghijk', published: null, kind: 'video', content: null }]);
+  assert.equal(video, 1);
+  const id = store.items().find((i) => i.kind === 'video')!.id as number;
+  const transcript = { language: 'en', auto: false, paragraphs: [[0, 'Hello.']] as [number, string][] };
+  store.transcriptFetched(id, transcript);
+  store.setSummaries(true);
+  assert.equal(store.item(id)!.summary_state, 'waiting');
+  assert.ok(store.askSummaryUnlessAsked(id));
+  store.setSummaries(false);
+  assert.equal(store.item(id)!.summary_state, 'waiting', 'asked for');
+  const asked = store.query<{ asked_at: number; template_id: number | null }>('SELECT asked_at, template_id FROM videos WHERE item_id = ?', [id])[0];
+  assert.ok(store.askSummary(id, 7));
+  assert.equal(store.askSummaryUnlessAsked(id), false);
+  assert.equal(store.query<{ template_id: number }>('SELECT template_id FROM videos WHERE item_id = ?', [id])[0].template_id, 7);
+  assert.ok(asked.asked_at > 0 && asked.template_id === null);
+  // A caption failure that ends after the transcript came changes nothing.
+  store.transcriptFailed(id, 'No captions (yet)');
+  const row = store.query<{ transcript: string | null; transcript_error: string | null }>('SELECT transcript, transcript_error FROM videos WHERE item_id = ?', [id])[0];
+  assert.deepEqual([JSON.parse(row.transcript!), row.transcript_error], [transcript, null]);
+});
+
 test('images are checked to be pictures', () => {
   assert.equal(imageType(PNG), 'png');
   assert.equal(imageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'jpg');

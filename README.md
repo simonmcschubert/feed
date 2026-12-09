@@ -193,8 +193,9 @@ opens it in the reader.
 
 Claude then summarizes the link with the default template, before any other
 summary, and also when summaries are off in Settings. A link already in Feed
-without a summary gets one the same way; a video in it without captions has
-its captions fetched again, and is summarized once they come. Each summary counts
+without a summary gets one the same way, unless one is asked for already; a
+video in it without captions has its captions fetched again, and is
+summarized once they come. Each summary counts
 toward the limits of the Claude subscription, as all summaries do (see
 [Videos](#videos-transcripts-and-summaries)).
 
@@ -202,7 +203,8 @@ A link already in Feed, from a source or added before, is not added again:
 Feed selects the item that has it. Two YouTube links are the same when they
 name the same video; two article links when they match without `www.`, the
 part after `#` and tracking parameters (`utm_…`, `fbclid` and the like;
-on Substack also its share parameters `r` and `s`).
+also Substack's share parameters `r` and `s` on `*.substack.com` and for
+posts of a Substack followed in Feed).
 Nothing is added for a page that cannot be reached, is not a web page, has
 no article text, or is on a local or private address.
 

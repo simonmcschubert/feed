@@ -1096,6 +1096,8 @@ addEventListener('keydown', (event) => {
   }
   // Keys typed into a field stay there; a radio or checkbox (Settings) has no use for them.
   if (event.ctrlKey || event.altKey || event.metaKey || event.target.closest('input:not([type="radio"], [type="checkbox"]), select, textarea')) return;
+  // Enter and Space press the focused button or link.
+  if ((event.key === 'Enter' || event.key === ' ') && event.target.closest('button, a[href], summary, [role="button"]')) return;
   const key = event.key;
   if (key === 'r') return void sync();
   if (state.view === 'feed') {

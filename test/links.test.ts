@@ -83,8 +83,9 @@ describe('addresses', () => {
     const navigation = { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' };
     assert.ok(shareMayAdd('GET', headers({ ...navigation, 'sec-fetch-site': 'none' })), 'the share sheet');
     assert.ok(shareMayAdd('GET', headers({ ...navigation, 'sec-fetch-site': 'same-origin' })));
-    for (const refused of [{}, { ...navigation, 'sec-fetch-site': 'cross-site' }, { ...navigation, 'sec-fetch-site': 'same-site' },
+    for (const refused of [{} as Record<string, string>, { ...navigation, 'sec-fetch-site': 'cross-site' }, { ...navigation, 'sec-fetch-site': 'same-site' },
       { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'image' },
+      { 'sec-fetch-site': 'none' }, { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'navigate' }, { 'sec-fetch-site': 'none', 'sec-fetch-dest': 'document' },
       { ...navigation, 'sec-fetch-site': 'none', 'sec-purpose': 'prefetch;prerender' }]) {
       assert.ok(!shareMayAdd('GET', headers(refused)), JSON.stringify(refused));
     }
@@ -257,24 +258,33 @@ describe('adding links', () => {
     for (const again of [`${web.url}/posts/one/?utm_campaign=post&fbclid=abc`, `${web.url}/posts/one#comments`]) {
       assert.deepEqual([(await add(again)).id, (await add(again)).existing], [article.id, true], again);
     }
-    // On Substack, also with its share parameters: known once the page is fetched.
-    web.pages.set('/p/shared', [200, 'text/html', SUBSTACK]);
-    web.pages.set('/p/shared?r=2bjtip&utm_medium=ios', [200, 'text/html', SUBSTACK]);
-    const post = await add(`${web.url}/p/shared`);
-    assert.deepEqual(await add(`${web.url}/p/shared?r=2bjtip&utm_medium=ios`), { id: post.id, existing: true, kind: 'article', title: 'A Substack post' });
     await feed.summarized();
-    assert.equal((await feed.items()).length, 3);
-    assert.equal(calls().length, 3, 'one summary each');
+    assert.equal((await feed.items()).length, 2);
+    assert.equal(calls().length, 2, 'one summary each');
   });
 
-  test('two pages that differ in a parameter some sites use for content are two items', async () => {
-    web.pages.set('/post?source=first', [200, 'text/html', ARTICLE]);
-    web.pages.set('/post?source=second', [200, 'text/html', ARTICLE.replace('Second paragraph.', 'Another paragraph.')]);
+  test("a post of a Substack followed here, shared with Substack's share parameters: the item there, not fetched", async () => {
+    substack();
+    await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
+    const [post] = await feed.items();
+    assert.equal(post.url, `${web.url}/p/five`);
+    const requests = web.requests.length;
+    assert.deepEqual([(await add(`${web.url}/p/five?r=2bjtip&s=w&utm_medium=ios`)).id, web.requests.length], [post.id, requests]);
+  });
+
+  test('two pages that differ in a parameter some sites use for content are two items, also when they mention Substack', async () => {
+    const page = ARTICLE.replace('Second paragraph.', 'Second paragraph, see <a href="https://someone.substack.com/p/x">this post</a>.');
+    web.pages.set('/post?source=first', [200, 'text/html', page]);
+    web.pages.set('/post?source=second', [200, 'text/html', page.replace('Second paragraph', 'Another paragraph')]);
+    web.pages.set('/post?s=1', [200, 'text/html', page]);
+    web.pages.set('/post?s=2', [200, 'text/html', page]);
     const first = await add(`${web.url}/post?source=first`);
     const second = await add(`${web.url}/post?source=second`);
     assert.deepEqual([first.existing, second.existing], [false, false]);
     assert.notEqual(first.id, second.id);
     assert.match((await item(second.id)).content, /Another paragraph/);
+    const [s1, s2] = [await add(`${web.url}/post?s=1`), await add(`${web.url}/post?s=2`)];
+    assert.deepEqual([s1.existing, s2.existing, s1.id === s2.id], [false, false, false]);
   });
 
   test('a video already in a followed channel: that item, now with a summary', async () => {
