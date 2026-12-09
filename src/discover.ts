@@ -302,11 +302,12 @@ export function parseSuggestion(answer: string): { profile: string; reason: stri
  * A failed scoring call ends scoring until the next sync: no round (a
  * reaction, Save, Draft, a source moved) and no view of the Discover tab
  * calls Claude to score again, and the list is made from what is scored. A
- * changed profile is a new start: it is tried once more, once per change. */
+ * changed profile is a new start: it is tried once more, once per change,
+ * also for the items a call left out. */
 export class Discover {
   private loop: Promise<void> | null = null;
   private wanted = false; // a round: the new items are scored, then a suggestion when it is due
-  private retry = false; // after a sync: the items an answer left out are tried again too
+  private retry = false; // after a sync or a changed profile: the items an answer left out are tried again too
   private listWanted = false; // today's list is made once scoring is over (after a sync, or the Discover view asked)
   private moved = new Set<number>(); // sources moved to Discover: their new items are scored, nothing else
   private tried: Set<number> | null = null; // the items scored in a pass a draft interrupted; the next round goes on with it
@@ -364,6 +365,16 @@ export class Discover {
       this.retry = true;
       this.listWanted = true;
     }
+    this.start();
+  }
+
+  /** The profile changed (Save, Accept): a new start for scoring. The items
+   * waiting are scored with it, also those a failed call or an answer left
+   * out before; no list is made. */
+  profileChanged(): void {
+    if (this.closed) return;
+    this.wanted = true;
+    this.retry = true;
     this.start();
   }
 
@@ -480,7 +491,7 @@ export class Discover {
     this.wanted = false;
     this.retry = false;
     this.moved.clear();
-    if (retry) this.failedWith = null; // a sync: scoring starts again
+    if (retry) this.failedWith = null; // a sync or a changed profile: scoring starts again
     if (claude && this.draftAsked) await this.draft(claude);
     // A round for a source moved to Discover scores its items alone; any
     // other scores all new items (and, after a sync, those left out).
@@ -507,7 +518,8 @@ export class Discover {
 
   /** Scores the new Discover items (of `sources` only, unless null) in
    * batches, until none is left, a call fails, or a draft is asked for (it
-   * goes first). An item a call left out waits for the next sync (`retry`).
+   * goes first). An item a call left out waits for the next sync or profile
+   * change (`retry`).
    * Nothing without a profile, nor after a call failed with it since the
    * last sync (failedWith). False when a draft interrupted it: the next
    * round goes on with it; true when it is over. */

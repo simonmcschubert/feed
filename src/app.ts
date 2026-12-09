@@ -378,7 +378,7 @@ export function createApp(deps: Deps): Hono {
   app.post('/api/profile', async (c) => {
     const { text } = await readJson(c);
     if (typeof text !== 'string' || text.length > MAX_PROFILE) throw new ValidationError(`The profile is text, up to ${MAX_PROFILE.toLocaleString('en')} characters`);
-    if (store.setProfile(text.trim())) discover.wake(); // the items waiting are scored with it
+    if (store.setProfile(text.trim())) discover.profileChanged(); // the items waiting are scored with it
     return c.json({ ok: true, profile: store.profile() });
   });
 
@@ -393,7 +393,7 @@ export function createApp(deps: Deps): Hono {
   app.post('/api/profile/suggestions/:id{[0-9]+}/:decision{accept|dismiss}', (c) => {
     const accept = c.req.param('decision') === 'accept';
     if (!store.decideSuggestion(Number(c.req.param('id')), accept)) return c.json({ error: 'No such suggestion waiting' }, 404);
-    if (accept) discover.wake();
+    if (accept) discover.profileChanged();
     return c.json({ ok: true, profile: store.profile() });
   });
 

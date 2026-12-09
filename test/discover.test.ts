@@ -710,6 +710,26 @@ describe('scoring and the day’s list', () => {
     assert.equal(state.discover.error, 'Scoring failed: Claude Code: Not logged in · Please run /login');
   });
 
+  for (const failing of ['a failed call', 'an empty answer']) {
+    test(`a changed profile scores again the items ${failing} left unscored, without a sync`, async () => {
+      const store = feed.feed.store;
+      store.setProfile(PROFILE);
+      const { ids } = pool(1);
+      if (failing === 'a failed call') fs.writeFileSync(path.join(bin, 'score-fail'), '');
+      else fs.writeFileSync(path.join(bin, 'score'), '[]');
+      await feed.api('POST', '/api/discover');
+      await settled();
+      assert.deepEqual(roles(), ['score']);
+      assert.equal(store.item(ids[0])!.score, null);
+      fs.rmSync(path.join(bin, 'score-fail'), { force: true });
+      fs.writeFileSync(path.join(bin, 'score'), answer([80]));
+      await feed.api('POST', '/api/profile', { text: `${PROFILE}\n- Evals` });
+      await settled();
+      assert.deepEqual(roles(), ['score', 'score']);
+      assert.equal(store.item(ids[0])!.score, 80);
+    });
+  }
+
   test('after a sync, the list is made once the scoring round is over, also when Draft comes in between', async () => {
     const store = feed.feed.store;
     store.setProfile(PROFILE);

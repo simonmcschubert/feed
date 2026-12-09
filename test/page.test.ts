@@ -16,11 +16,13 @@ import { TestFeed, fakeClaude, tempDir } from './helpers.ts';
 
 const realFetch = globalThis.fetch;
 const realSetInterval = globalThis.setInterval;
+const realTimeout = AbortSignal.timeout;
 
 let feed: TestFeed;
 let pages = 0;
 let pending = 0; // the page's requests not answered yet
 const held = new Map<string, { until: Promise<void>; release: () => void }>(); // requests ("GET /api/items/1") held back
+const failing = new Set<string>(); // requests answered once with 503, as by a server starting
 
 /** Holds the page's requests `request` back until release() is called. */
 function hold(request: string): () => void {
@@ -39,6 +41,8 @@ beforeEach(async (t) => {
 });
 
 afterEach(async () => {
+  AbortSignal.timeout = realTimeout;
+  failing.clear();
   for (const { release } of held.values()) release();
   held.clear();
   await until(() => pending === 0);
@@ -80,7 +84,14 @@ async function openPage(hash: string, tab = 'following'): Promise<Page> {
       requests.push(`${method} ${url}`);
       pending++;
       try {
-        await held.get(`${method} ${url}`)?.until;
+        const wait = held.get(`${method} ${url}`)?.until;
+        if (wait) {
+          await new Promise<void>((resolve, reject) => {
+            wait.then(resolve);
+            init.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+          });
+        }
+        if (failing.delete(`${method} ${url}`)) return new Response(JSON.stringify({ error: 'Feed is starting' }), { status: 503 });
         return await realFetch(new URL(url, base), { ...init, headers: { ...(init.headers as Record<string, string>), ...(method === 'GET' ? {} : { Origin: base }) } });
       } finally {
         pending--;
@@ -346,6 +357,66 @@ test('Sync pressed while a shared item is fetched waits until the item shows, as
   assert.equal(readerTitle(page), 'Shared', 'the reader stays');
   assert.ok(!page.requests.includes('POST /api/discover'), 'the reader shows, not the Discover feed');
   assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared], 'made by the sync, after the item showed');
+});
+
+test('a shared item named when the first state failed shows once a refresh loads the state, before anything makes today’s list', async () => {
+  const store = feed.feed.store;
+  const best = discoverItem('Best', 80);
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const day = localDate(clock.now());
+  failing.add('GET /api/state');
+  const page = await openPage(`#item=${shared}`, 'discover');
+  assert.equal(page.main.textContent, 'Feed is starting');
+  refresh(page); // the window shown again
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => pending === 0);
+  assert.ok(!page.requests.includes('POST /api/discover'), page.requests.join('\n'));
+  assert.equal(store.dayMade(day), false);
+
+  // Started now: a share that comes later shows too.
+  location.hash = `#item=${best}`;
+  await until(() => readerTitle(page) === 'Best');
+});
+
+test('Sync pressed while the address names a shared item whose hashchange is still to come shows the item first', async () => {
+  const store = feed.feed.store;
+  store.addSource({ kind: 'feed', platform: null, site: '127.0.0.1', title: 'Pool', url: `http://127.0.0.1:${feed.port}/`, fetch_url: `http://127.0.0.1:${feed.port}/no-feed` }, 'discover');
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const page = await openPage('');
+  await until(() => pending === 0);
+  location.hash = `#item=${shared}`;
+  page.window.document.getElementById('sync')!.click(); // before its hashchange
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => page.requests.includes('POST /api/sync') && pending === 0);
+  const item = page.requests.indexOf(`GET /api/items/${shared}`);
+  assert.ok(item >= 0 && item < page.requests.indexOf('POST /api/sync'), page.requests.join('\n'));
+  assert.equal(page.requests.filter((r) => r === `GET /api/items/${shared}`).length, 1, 'shown once');
+  assert.equal(readerTitle(page), 'Shared');
+});
+
+test('a shared item that does not come in time is given up: Sync goes on, and the page loads what is new while it waits', async () => {
+  const store = feed.feed.store;
+  store.addSource({ kind: 'feed', platform: null, site: '127.0.0.1', title: 'Pool', url: `http://127.0.0.1:${feed.port}/`, fetch_url: `http://127.0.0.1:${feed.port}/no-feed` }, 'discover');
+  const shared = discoverItem('Shared', 60);
+  const timeout = new AbortController(); // the shared item's timeout, ended here
+  AbortSignal.timeout = () => timeout.signal;
+  hold(`GET /api/items/${shared}`); // never answered
+  const page = await openPage(`#item=${shared}`);
+  await until(() => page.requests.includes(`GET /api/items/${shared}`));
+  page.window.document.getElementById('sync')!.click();
+  const states = () => page.requests.filter((r) => r === 'GET /api/state').length;
+  const before = states();
+  refresh(page); // the window shown again while Sync waits
+  await until(() => states() > before && pending === 1);
+  assert.ok(!page.requests.includes('POST /api/sync'), page.requests.join('\n'));
+
+  timeout.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+  await until(() => page.requests.includes('POST /api/sync') && pending === 0);
+  assert.equal(page.window.document.getElementById('toast')!.textContent, 'Feed took too long to answer');
+  assert.equal(readerTitle(page), null);
+  await until(() => page.window.document.getElementById('status')!.textContent !== 'Syncing…');
 });
 
 test('a source picked in Following that moved to Discover elsewhere: refreshed, Following shows all sources and what is unread', async () => {

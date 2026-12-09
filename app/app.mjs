@@ -69,20 +69,28 @@ function storage() {
 
 // --- server -------------------------------------------------------------------------
 
-async function api(method, path, body) {
+// A request to Feed's server; with `timeout` (ms), one not answered by then
+// fails.
+const TOO_LONG = 'Feed took too long to answer';
+async function api(method, path, body, { timeout } = {}) {
   let response;
   try {
     response = await fetch(path, {
       method,
       headers: body ? { 'Content-Type': 'application/json' } : {},
       body: body ? JSON.stringify(body) : undefined,
+      signal: timeout ? AbortSignal.timeout(timeout) : undefined,
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === 'TimeoutError') throw new Error(TOO_LONG);
     banner("Feed's server can't be reached. It may be restarting; this page tries again in a minute.");
     throw new Error("The server can't be reached");
   }
   $('banner').hidden = true;
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch((error) => {
+    if (error?.name === 'TimeoutError') throw new Error(TOO_LONG);
+    return {};
+  });
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
 }
@@ -124,15 +132,26 @@ function resetSource() {
 // --- sync -----------------------------------------------------------------------------
 
 // The server makes today's Discover list after a sync: pressed while a
-// shared item or link is being shown, the sync waits until it shows, so
-// the list does not come first.
+// shared item or link is being shown, or while the address names one whose
+// hashchange is still to come, the sync shows it first, so the list does not
+// come first. Pressed before the page started (its first state failed, say),
+// it starts it, the share with it. While it waits, the page goes on loading
+// what is new (syncWaits).
+let syncWaits = false;
 async function sync() {
   if (state.syncing) return;
   state.syncing = true;
+  syncWaits = true;
   setStatus('Syncing…');
   render();
   try {
-    await sharesShown();
+    if (!loaded) await start();
+    for (;;) {
+      await sharesShown();
+      if (!location.hash) break;
+      await fromShare();
+    }
+    syncWaits = false;
     await api('POST', '/api/sync');
     await load();
     await refreshReader();
@@ -142,6 +161,7 @@ async function sync() {
     setStatus(error.message);
   } finally {
     state.syncing = false;
+    syncWaits = false;
     render();
   }
   watch();
@@ -203,7 +223,7 @@ async function watch() {
   try {
     while (state.summaries.running || state.serverSyncing || state.saves.running || state.discover.running || state.discover.preparing) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
-      if (state.syncing || state.adding || state.link.adding) continue; // they load and render themselves
+      if ((state.syncing && !syncWaits) || state.adding || state.link.adding) continue; // they load and render themselves
       await refresh();
     }
   } catch {
@@ -245,13 +265,15 @@ function discoverSignature() {
   return JSON.stringify([drafting, working, error, suggestion?.id, profileRevision, claude]);
 }
 
-// The server syncs every hour; a window left open shows what it found.
-setInterval(() => {
-  if (!document.hidden && !state.syncing && !state.adding && !state.link.adding) refresh().then(() => watch(), () => {});
-}, 60_000);
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !state.syncing && !state.adding && !state.link.adding) refresh().then(() => watch(), () => {});
-});
+// The server syncs every hour; a window left open (or shown again) shows
+// what it found, unless a sync, or a source or link being added, loads it
+// itself. Before the page started (its first state failed), this starts it.
+function catchUp() {
+  if (document.hidden || (state.syncing && !syncWaits) || state.adding || state.link.adding) return;
+  (loaded ? refresh() : start()).then(() => watch(), () => {});
+}
+setInterval(catchUp, 60_000);
+document.addEventListener('visibilitychange', catchUp);
 
 // --- actions --------------------------------------------------------------------------
 
@@ -392,13 +414,17 @@ async function openItem(item) {
   showReader(full);
 }
 
+// A shared item still not fetched after this long is not shown: nothing
+// else (a sync, today's list) waits on it longer.
+const SHARE_TIMEOUT = 15_000;
+
 // Shows an item in the reader, noting nothing: one the address names
 // (#item=, from /share), which another site may have made. Opening it
 // from the list then notes it.
 async function viewItem(id) {
   let item;
   try {
-    item = await api('GET', `/api/items/${id}`);
+    item = await api('GET', `/api/items/${id}`, undefined, { timeout: SHARE_TIMEOUT });
   } catch (error) {
     toast(error.message === 'No such item' ? 'The shared item is no longer in Feed' : error.message, 5000);
     return;
@@ -1595,32 +1621,39 @@ try {
   // Following
 }
 
-// Once started, the address changing to a shared item or link shows it.
-// Before, the start shows it, also one that comes while the state loads.
+// The start: loads the state, then shows a shared item or link the address
+// names (#item=, #add=), also one that comes while the state loads. Until it
+// shows, nothing makes today's Discover list, not this load nor a refresh or
+// sync that comes meanwhile (sharing); then the Discover feed does, if it
+// shows. A start that failed (the server restarting, say) is made again by
+// the next refresh or Sync, the share with it. Once the state loaded, a
+// refresh loads it again (loaded); once the share shows, the address
+// changing to a shared item or link shows it (started, hashchange).
+let loaded = false;
 let started = false;
+let starting = null;
+function start() {
+  starting ??= whileSharing(async () => {
+    await load();
+    loaded = true;
+    setStatus(updated());
+    render();
+    try {
+      while (location.hash) await showShared(); // also one that came meanwhile
+    } finally {
+      started = true;
+    }
+  }).then(() => {
+    showDiscover();
+    watch();
+  }).finally(() => {
+    starting = null;
+  });
+  return starting;
+}
+
 addEventListener('hashchange', () => {
   if (started) fromShare().then(showDiscover);
 });
 
-(async () => {
-  // A shared item or link (#item=, #add=) shows first: until it does,
-  // nothing makes today's Discover list, not this load nor a refresh or
-  // sync that comes meanwhile (sharing); then the Discover feed does, if it
-  // shows.
-  const loaded = await whileSharing(async () => {
-    try {
-      await load();
-    } catch (error) {
-      main.replaceChildren(h('p', { class: 'pad bad' }, error.message));
-      return false;
-    }
-    setStatus(updated());
-    render();
-    while (location.hash) await showShared(); // also one that came meanwhile
-    return true;
-  });
-  if (!loaded) return;
-  started = true;
-  showDiscover();
-  watch();
-})();
+start().catch((error) => main.replaceChildren(h('p', { class: 'pad bad' }, error.message)));
