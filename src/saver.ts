@@ -306,7 +306,7 @@ export class Saver {
       fs.rmSync(partial, { recursive: true, force: true });
       await this.git(['clone', '--quiet', '--', remote, partial], path.dirname(dir), { seconds: CLONE_SECONDS });
       fs.writeFileSync(path.join(partial, '.git', OWNED), 'This clone belongs to Feed, which resets it before each save.\n');
-      fs.rmSync(dir, { recursive: true, force: true }); // empty, checked above
+      if (fs.existsSync(dir)) fs.rmdirSync(dir); // empty, checked above; fails if something came in since
       fs.renameSync(partial, dir);
       this.log(`knowledge: cloned ${remote} into ${dir}`);
     }

@@ -152,7 +152,7 @@ export function parseTopicAnswer(answer: string, topics: string[]): { topic: str
 /** A summary as the file holds it: headings at ### and lower, so the file
  * has exactly two ## sections. */
 export function summaryForFile(summary: string): string {
-  const lines = summary.trim().split('\n');
+  const lines = summary.trim().split(/\r?\n/);
   let fence: string | null = null; // the open code block's fence, as ``` or ~~~~
   for (let i = 0; i < lines.length; i++) {
     const found = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);

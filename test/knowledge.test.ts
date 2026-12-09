@@ -145,6 +145,7 @@ test('summaries keep to ### headings; transcripts start each paragraph with its 
   assert.equal(summaryForFile('```\ncode\n```\nDone'), '```\ncode\n```\nDone', 'a closed block gets nothing added');
   assert.equal(summaryForFile('````\n```\nstill code'), '````\n```\nstill code\n````');
   assert.equal(summaryForFile('```a `literal` here```\n## After'), '```a `literal` here```\n### After', 'inline code at the start of a line is not a fence');
+  assert.equal(summaryForFile('```\r\n## in code\r\n```\r\n## After'), '```\n## in code\n```\n### After', 'Windows line ends');
   assert.equal(transcriptText({ language: 'en', auto: true, paragraphs: [[5, 'Hi\nthere.'], [3725, 'Later.']] }), '[0:05] Hi there.\n\n[1:02:05] Later.');
 });
 
