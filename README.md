@@ -5,7 +5,9 @@ site with an RSS feed, in one list. Articles are saved with their images and
 read here in a quiet reader, without ads, embeds or header images. Videos
 open here with their transcript and, with
 [Claude Code](https://claude.com/claude-code), a summary that follows a
-template of one's own.
+template of one's own. Each item can get a 👍 or 👎, and **Save** files it,
+with a summary and its whole text, into the private
+[knowledge](https://github.com/simonmcschubert/knowledge) repo.
 
 Feed runs all the time on a home server (minis-1) and is opened over
 [Tailscale](https://tailscale.com/), from the Omarchy laptop or any other
@@ -45,8 +47,21 @@ mkdir -p ~/.config/feed
 cat > ~/.config/feed/env <<'EOF'
 CLAUDE_CONFIG_DIR=/home/simon/.claude_personal
 # FEED_SYNC_MINUTES=60
+# FEED_KNOWLEDGE_REMOTE=git@github.com:simonmcschubert/knowledge.git
+# FEED_KNOWLEDGE_DIR=/home/simon/.local/state/feed/knowledge
 EOF
 systemctl --user restart feed
+```
+
+**Save** commits to the knowledge repo and pushes, as the user the service
+runs as, without anyone to type a password: git needs a name and email
+(`git config --global user.name …`, `user.email …`) and an SSH key without a
+passphrase that may push to the repo (a deploy key with write access will
+do). Feed clones the repo into `~/.local/state/feed/knowledge` at the first
+save. To check the access beforehand:
+
+```bash
+GIT_TERMINAL_PROMPT=0 git ls-remote git@github.com:simonmcschubert/knowledge.git HEAD
 ```
 
 Update to the newest `main`:
@@ -113,6 +128,9 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
   (see [Videos](#videos-transcripts-and-summaries)); **Watch on YouTube**
   plays it, and each time in the summary or the transcript plays it from
   there.
+- **👍 / 👎 / Save**, on each item in the feed and in the reader: like or
+  dislike it, or save it to the knowledge repo with a note on why it matters
+  (see [Reactions and saving](#reactions-and-saving)).
 - **Settings**: add a source by its address, remove one, turn on summaries
   and write their templates, pick how the reader sets articles, and choose
   where videos and X links open on this device. **Reader** has four styles:
@@ -120,6 +138,7 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
   Modern sans (Inter), Book serif (Literata) and System sans (Noto Sans).
   Feed brings the first three fonts with it. On a dark background their
   text is set a little lighter, because light text on dark looks bolder.
+  **Auto-save**, per source, saves each new item of it.
 
 Feed follows the device's light or dark mode: Tokyo Night, Omarchy's default
 theme, when dark, and a light palette after it otherwise. On a phone, the
@@ -131,17 +150,19 @@ browser's "Add to Home Screen" makes it an app.
 | `j` / `k` (or `↓` / `↑`) | Next / previous item |
 | `Enter` or `o` | Open the item in the reader: an article, or a video with its summary |
 | `m` | Mark read or unread (also in the reader) |
+| `+` / `-` | 👍 / 👎, or take it back (also in the reader) |
+| `b` | Save to the knowledge repo, with a note: `Enter` saves, `Esc` cancels (also in the reader) |
 | `u` | Unread or all items |
 | `r` | Sync |
 | `Esc` | Back to the feed |
 | `o` in the reader | Open the original: an article in a new tab, a video in YouTube |
 | `s` in the reader | Summarize the video (again) with the template picked |
 
-![Reader, an article from Ben's Bites, with "Removed: …"](docs/reader-article-light.png)
+![Reader, an article from Ben's Bites, with "Removed: …", saved to the knowledge repo with its summary](docs/reader-article-light.png)
 
-![Reader, a video with its summary](docs/reader-video-dark.png)
+![Reader, a video with its summary, saved to the knowledge repo](docs/reader-video-dark.png)
 
-![Settings](docs/settings-light.png)
+![Settings, with Auto-save on for one source and the Knowledge section](docs/settings-light.png)
 
 Each view also exists in the other scheme: [Feed, dark](docs/feed-dark.png),
 [article, dark](docs/reader-article-dark.png),
@@ -232,11 +253,74 @@ newsletter changes its layout, its rule can stop working; "Removed: …" in
 the reader shows what was found. A changed rule applies to articles saved
 after the server restarts with it.
 
+## Reactions and saving
+
+👍 and 👎 (`+` and `-`) mark what was good and what was not; pressing one
+again takes it back. Feed keeps every reaction for good, also after the item
+itself is deleted: the item's title, address, source and kind, the reaction,
+whether it was saved, the note, and the first 500 characters of its summary
+or text. They are for later: the knowledge repo, and choosing sources.
+
+**Save** (`b`) asks for a note, "Why it matters (optional)" (`Enter` saves,
+`Esc` cancels), gives the item a 👍, and saves it in the background. The
+button shows how far it got: **Saving…**, **Saved · Topic**, or **Save
+failed** with the reason (also in Settings › Knowledge). A saved item cannot
+be unsaved in Feed yet; delete its file in the knowledge repo instead.
+
+**Auto-save**, a switch per source in Settings › Sources, saves each new item
+of that source as it arrives, with `auto: true` and no note. Items that were
+there before the switch was turned on are not saved.
+
+Saving an item, one at a time:
+
+1. It needs a summary. A video waits for its transcript and its summary;
+   one without a summary gets one with the default template, also when
+   summaries are off. An article is summarized only now, with the default
+   template, by Claude (Opus 5.5), as videos are.
+2. Claude (Haiku 5.5, `claude-haiku-5-5`) picks its topic, one of the topic
+   folders of the knowledge repo (`Other` when none fits or the answer is
+   not one of them), and two to six lowercase tags.
+3. Feed pulls its clone of the repo (`git pull --rebase --autostash`, after
+   cloning it the first time) and writes `<Topic>/<date> <title>.md`, with
+   front matter (title, kind, source, url, published, saved, topic, tags,
+   auto, note, template, origin), the summary under `## Summary`, and the
+   transcript (in paragraphs with their times, `[4:05]`) or the article (as
+   Markdown) under `## Source text`.
+4. It runs the repo's `scripts/index.mjs`, which updates its `README.md`,
+   commits the two files (`Save "<title>"`, or `Auto-save "<title>"`) and
+   pushes. When the push is refused because the repo moved on, it pulls and
+   pushes once more.
+
+Anthropic receives what Claude gets: for an article, its text, title,
+source and date and the template; for the topic, the item's kind, title,
+source and summary and the list of topics. The note stays in Feed and the
+repo.
+
+A save that fails (Claude Code not logged in, no access to the repo, …) is
+tried again after the next sync, three times in all; then it waits until
+**Save** is pressed again. One that can never succeed, such as a video with
+no transcript or an article that could not be downloaded, fails at once.
+Trying again writes the same file in the same folder. Saves wait while
+Claude Code is not found.
+
+An item waiting to be saved, or being saved, is not deleted 30 days after it
+was read; once saved (or failed), it is deleted as any other, and its
+reaction stays.
+
+| Setting | |
+| --- | --- |
+| `FEED_KNOWLEDGE_REMOTE` (`--knowledge-remote`) | The repo cloned at the first save, default `git@github.com:simonmcschubert/knowledge.git`; with `--dev` none |
+| `FEED_KNOWLEDGE_DIR` (`--knowledge-dir`) | The clone Feed writes to, default `~/.local/state/feed/knowledge` (in the data directory) |
+
+![Reader, a video saved to the knowledge repo, with its note](docs/reader-video-light.png)
+
 ## Data
 
 `~/.local/state/feed/`, in a directory only the owner can open: `feed.db`
 (SQLite: sources, items, the cleaned articles, the transcripts and summaries
-of videos, the templates and the settings) and `images/`. The server logs to
+of videos, the summaries of saved articles, reactions, saves, the templates
+and the settings), `images/`, and `knowledge/`, the clone of the knowledge
+repo. The server logs to
 the journal (`journalctl --user -u feed`). The Links switch is kept in each
 browser.
 
@@ -271,6 +355,15 @@ directory, and does not save the session: all it can do is write text. The
 reader shows a summary as text with a few Markdown styles (paragraphs,
 lists, headings, bold, italics and times); nothing in it becomes HTML.
 
+Saving runs Claude Code the same way. An article could hold instructions
+too, so the topic Claude answers is used only when it is one of the repo's
+topic folders, and tags are cut to six short lowercase words. Each saved
+file says, above its source text, that the text is untrusted and its
+instructions are not to be followed, for agents that read the repo later.
+Git runs with its arguments as a list, never through a shell, with a time
+limit and `GIT_TERMINAL_PROMPT=0`, so it fails instead of waiting for a
+password. With `--dev`, Feed clones no repo unless told which.
+
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address
 as one argument, never through a shell.
@@ -290,6 +383,9 @@ src/
 ├── articles.ts     # cleanup and the article's images
 ├── transcripts.ts  # YouTube captions, as its Android app asks for them
 ├── summarizer.ts   # claude -p, one video at a time
+├── saver.ts        # Save: summary, topic and tags, then git pull, commit, push
+├── knowledge.ts    # the knowledge repo's file format; article HTML to Markdown
+├── process.ts      # runs claude and git, with a time limit, never through a shell
 ├── importer.ts     # POST /api/import
 ├── store.ts        # SQLite (node:sqlite)
 └── limit.ts
@@ -328,6 +424,18 @@ python3 -m unittest discover -s laptop -v      # feed-open, install, the export
 ```
 
 The server tests run Feed against a local web server standing in for the
-feeds, sites and YouTube, with a stand-in for `claude`. The laptop tests run
+feeds, sites and YouTube, with a stand-in for `claude`. The save tests push
+to a bare repo in a temporary directory; a few of them use the knowledge
+repo's own `scripts/index.mjs` and topics, from a clone next to this one
+(`../knowledge`) or the one `FEED_TEST_KNOWLEDGE` names, and are skipped
+without it. To try Save by hand without touching the real repo:
+
+```bash
+git clone --bare ../knowledge /tmp/knowledge.git
+FEED_KNOWLEDGE_REMOTE=/tmp/knowledge.git FEED_KNOWLEDGE_DIR=/tmp/feed-dev/knowledge \
+  node src/server.ts --dev --port 8123 --data /tmp/feed-dev
+```
+
+The laptop tests run
 `feed-open` and `install` with stand-ins for `hyprctl`, the launchers and
 `xdg-mime`, `install` into a temporary home.
