@@ -428,6 +428,71 @@ main {
   padding: 40px 12px;
 }
 
+/* The Feed's tabs: Following and Discover. */
+.feed-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 14px 0 0;
+}
+
+/* Discover: today's list. Each row has its rank, and Claude's score and
+   reason on a line of its own under the title. */
+.discover-day {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pick {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.pick .rank {
+  width: 1.4em;
+  flex: none;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.pick .reason {
+  order: 1;
+  flex-basis: 100%;
+  padding-left: calc(2.6 * 14px + 24px); /* under the title: past the rank and the kind */
+  color: var(--fg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.pick.read .reason {
+  color: var(--fg-muted);
+}
+
+.pick .score {
+  display: inline-block;
+  min-width: 2.2em;
+  margin-right: 4px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.flag.wild {
+  color: var(--green);
+}
+
+.list-end {
+  margin: 18px 12px 0;
+  font-size: 13px;
+}
+
+.reader .discover-note {
+  margin: 4px 0 0;
+  font: var(--reader-meta);
+  font-size: 13px;
+  color: var(--fg-muted);
+}
+
 .hint {
   margin-top: 24px;
   color: var(--fg-muted);
@@ -989,6 +1054,100 @@ main {
   padding: 3px 16px 3px 0;
 }
 
+.settings h3 {
+  margin: 16px 0 4px;
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings h3 .muted {
+  font-weight: 400;
+}
+
+.add select.tier {
+  flex: none;
+}
+
+.sources .tier {
+  flex: none;
+  padding: 2px 6px;
+  font-size: 13px;
+}
+
+/* Settings > Discover: Claude's suggestion, line by line, and the profile. */
+.suggestion {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.suggestion .head {
+  margin: 0 0 8px;
+}
+
+.diff {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  max-height: 24em;
+  overflow: auto;
+  background: var(--sunken);
+  border-radius: 6px;
+  font: 13px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff .same {
+  color: var(--fg-muted);
+}
+
+.diff .added {
+  color: var(--green);
+}
+
+.diff .removed {
+  color: var(--red);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.suggestion .row,
+.profile-editor .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+button.primary {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+button.primary:hover:not(:disabled) {
+  color: var(--bg);
+  border-color: var(--fg-strong);
+}
+
+.profile-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.profile-editor textarea {
+  background: var(--sunken);
+}
+
+.settings .notice {
+  margin: 0 0 12px;
+}
+
 /* Settings > Summaries */
 
 .toggle {
@@ -1154,6 +1313,39 @@ textarea {
   .item .meta {
     max-width: none;
     padding-left: calc(1.2em + 10px);
+  }
+
+  .pick .title {
+    flex-basis: calc(100% - 5em);
+  }
+
+  .pick .meta,
+  .pick .reason {
+    padding-left: calc(2.6 * 14px + 20px);
+  }
+
+  /* Under the reason, lined up with the title. */
+  .pick .reactions {
+    order: 2;
+    width: auto;
+    margin-left: calc(2.6 * 14px + 20px);
+  }
+
+  .discover-day {
+    order: 1;
+    flex-basis: 100%;
+  }
+
+  .add {
+    flex-wrap: wrap;
+  }
+
+  .add input {
+    flex-basis: 100%;
+  }
+
+  .sources li {
+    flex-wrap: wrap;
   }
 
   .reader {
