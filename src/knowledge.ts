@@ -155,9 +155,11 @@ export function summaryForFile(summary: string): string {
   const lines = summary.trim().split('\n');
   let fence: string | null = null; // the open code block's fence, as ``` or ~~~~
   for (let i = 0; i < lines.length; i++) {
-    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    const found = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    const mark = found?.[1];
     if (fence === null) {
-      if (mark) fence = mark;
+      // A backtick fence's info string has no backticks (else it is inline code).
+      if (mark && !(mark[0] === '`' && found![2].includes('`'))) fence = mark;
       else lines[i] = lines[i].replace(/^ {0,3}#{1,2}(?=[ \t]|$)/, '###');
     } else if (mark && mark[0] === fence[0] && mark.length >= fence.length && !lines[i].trim().slice(mark.length).trim()) {
       fence = null;

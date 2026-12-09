@@ -161,6 +161,7 @@ export class Saver {
         const file = await this.save(job, claude);
         if (this.closed) return;
         this.error = '';
+        this.failedAt.delete(id);
         this.log(`saved item ${id} to knowledge: ${file}`);
       } catch (error) {
         if (this.closed) return; // stopped with the server; tried again next time
@@ -299,8 +300,14 @@ export class Saver {
       if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new SaveError(`${dir} is not a clone of the knowledge repo`);
       if (!remote) throw new SaveError('There is no knowledge repo to save to: set FEED_KNOWLEDGE_REMOTE');
       fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
-      await this.git(['clone', '--quiet', '--', remote, dir], path.dirname(dir), { seconds: CLONE_SECONDS });
-      fs.writeFileSync(path.join(dir, '.git', OWNED), 'This clone belongs to Feed, which resets it before each save.\n');
+      // Cloned next to it and moved into place once marked, so a clone cut
+      // off halfway is never taken for someone else's checkout.
+      const partial = `${dir}.partial`;
+      fs.rmSync(partial, { recursive: true, force: true });
+      await this.git(['clone', '--quiet', '--', remote, partial], path.dirname(dir), { seconds: CLONE_SECONDS });
+      fs.writeFileSync(path.join(partial, '.git', OWNED), 'This clone belongs to Feed, which resets it before each save.\n');
+      fs.rmSync(dir, { recursive: true, force: true }); // empty, checked above
+      fs.renameSync(partial, dir);
       this.log(`knowledge: cloned ${remote} into ${dir}`);
     }
     if (!fs.existsSync(path.join(dir, 'scripts', 'index.mjs'))) throw new SaveError(`${dir} has no scripts/index.mjs; is it the knowledge repo?`);

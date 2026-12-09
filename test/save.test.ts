@@ -291,6 +291,17 @@ describe('saving to knowledge', () => {
     assert.equal((await item(Fifth.id)).save_attempts, 2);
   });
 
+  test('a clone cut off halfway is cloned again, marked as Feed\'s', async () => {
+    const dir = feed.feed.saver.config.dir;
+    fs.mkdirSync(`${dir}.partial/.git`, { recursive: true }); // as when Feed stopped during the clone
+    const { Fifth } = await articles();
+    await feed.api('POST', `/api/items/${Fifth.id}/save`, {});
+    await feed.saved();
+    assert.equal((await item(Fifth.id)).save_state, 'saved');
+    assert.ok(fs.existsSync(path.join(dir, '.git', 'feed-clone')));
+    assert.ok(!fs.existsSync(`${dir}.partial`));
+  });
+
   test('Feed does not reset a checkout it did not clone', async () => {
     const dir = feed.feed.saver.config.dir;
     git(['clone', '--quiet', bare, dir]);
