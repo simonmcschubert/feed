@@ -108,11 +108,11 @@ export function scorePrompt(profile: string, items: ScoreItem[]): string {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Claude's answer as JSON: the whole answer, or the whole inside one code
- * fence marked json (```json); undefined for anything else, as text around
- * it or a fence of another kind. */
+ * fence marked json (```json), its lines ending in LF or CRLF; undefined
+ * for anything else, as text around it or a fence of another kind. */
 function jsonAnswer(answer: string): unknown {
   let text = answer.trim();
-  const fence = /^```json[ \t]*\n([\s\S]*)\n[ \t]*```$/i.exec(text);
+  const fence = /^```json[ \t]*\r?\n([\s\S]*)\r?\n[ \t]*```$/i.exec(text);
   if (fence) text = fence[1];
   try {
     return JSON.parse(text);
@@ -259,11 +259,11 @@ export function suggestPrompt(profile: string, reactions: KeptReaction[]): strin
   return `The current profile and the reactions since, the newest first, as JSON:\n\n${dataJson(data)}\n\nAnswer with the JSON object only.\n`;
 }
 
-/** A profile Claude wrote, without a code fence around it; throws
- * SummaryError when there is none. */
+/** A profile Claude wrote, without a code fence around it (its lines ending
+ * in LF or CRLF); throws SummaryError when there is none. */
 export function profileText(answer: string): string {
   let text = answer.trim();
-  const fence = /^```[a-z]*\n([\s\S]*?)\n```$/i.exec(text);
+  const fence = /^```[a-z]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
   if (fence) text = fence[1].trim();
   if (!text) throw new SummaryError('Claude answered with no profile');
   if (text.length > MAX_PROFILE) throw new SummaryError(`The profile Claude wrote is longer than ${MAX_PROFILE} characters`);
@@ -289,13 +289,26 @@ export function parseSuggestion(answer: string): { profile: string; reason: stri
 }
 
 /** Scores, makes the day's lists, drafts and suggests, one call to Claude
- * Code at a time, in rounds that a sync, a reaction or Draft starts. A
- * failed call ends what it was part of; Closing (the server stopping) stops
- * a call without counting it. */
+ * Code at a time, in rounds that a sync, a reaction, Save, the profile,
+ * Draft, a source moved to Discover or the Discover view start. A failed
+ * call ends what it was part of; Closing (the server stopping) stops a call
+ * without counting it.
+ *
+ * Today's list is made only once scoring is over: while Claude scores, or
+ * new items wait to be, a list made would leave out what is scored next,
+ * for the whole day. Scoring a draft interrupts goes on after the draft,
+ * and the list waits for that too. Without a profile or Claude Code,
+ * nothing can be scored, and the list is made from what was scored before;
+ * a failed call ends scoring until the next sync, and the list is made
+ * from what is scored. */
 export class Discover {
   private loop: Promise<void> | null = null;
-  private wanted = false;
-  private afterSync = false; // the next round makes today's list, if there is none
+  private wanted = false; // a round: the new items are scored, then a suggestion when it is due
+  private retry = false; // after a sync: the items an answer left out are tried again too
+  private listWanted = false; // today's list is made once scoring is over (after a sync, or the Discover view asked)
+  private moved = new Set<number>(); // sources moved to Discover: their new items are scored, nothing else
+  private tried: Set<number> | null = null; // the items scored in a pass a draft interrupted; the next round goes on with it
+  private scoring = false;
   private draftAsked = false;
   private closed = false;
   private processes = new Processes();
@@ -335,13 +348,29 @@ export class Discover {
     };
   }
 
-  /** A round: scores what is new (after a sync, also makes today's list
-   * when there is none) and suggests a change to the profile when it is
-   * due. */
+  /** A round: scores what is new and suggests a change to the profile when
+   * it is due. After a sync, it also tries again the items an answer left
+   * out, and then makes today's list when there is none. */
   wake(afterSync = false): void {
     if (this.closed) return;
     this.wanted = true;
-    if (afterSync) this.afterSync = true;
+    if (afterSync) {
+      this.retry = true;
+      this.listWanted = true;
+    }
+    this.start();
+  }
+
+  /** A source moved to Discover: its items not scored yet are scored, and
+   * nothing else happens: no other source's items, no item tried again, no
+   * list, no suggestion. Those keep their own triggers. */
+  scoreSource(id: number): void {
+    if (this.closed) return;
+    this.moved.add(id);
+    this.start();
+  }
+
+  private start(): void {
     if (!this.loop) {
       this.loop = this.work().finally(() => {
         this.loop = null;
@@ -359,18 +388,49 @@ export class Discover {
     return true;
   }
 
-  /** Today's list as it is; made false (and no picks) before it is made. */
-  current(): { day: string; made: boolean; picks: Record<string, unknown>[] } {
+  /** Today's list as it is; made false (and no picks) before it is made,
+   * and preparing while it waits for scoring to be over. */
+  current(): { day: string; made: boolean; preparing: boolean; picks: Record<string, unknown>[] } {
     const day = localDate(clock.now());
-    return { day, made: this.store.dayMade(day), picks: this.store.picks(day) };
+    const made = this.store.dayMade(day);
+    return { day, made, preparing: !made && this.listWanted, picks: this.store.picks(day) };
   }
 
   /** Today's list, made now when there is none yet (the first view of the
-   * day). */
-  today(): { day: string; made: boolean; picks: Record<string, unknown>[] } {
+   * day). While Claude scores, or new items wait to be scored, it is made
+   * once scoring is over instead: preparing then, and those items are
+   * scored now when no round would score them (the server started since
+   * they came, say). */
+  today(): { day: string; made: boolean; preparing: boolean; picks: Record<string, unknown>[] } {
+    if (!this.store.dayMade(localDate(clock.now()))) {
+      if (this.scoringPending()) {
+        this.listWanted = true;
+        this.start();
+      } else {
+        this.makeList();
+      }
+    }
+    return this.current();
+  }
+
+  /** Whether scoring is going on or due: Claude Code and a profile are
+   * there (without them nothing can be scored), and Claude scores now, a
+   * round is to score, or items are new and not scored yet. */
+  private scoringPending(): boolean {
+    if (this.find() === null || !this.store.profile()) return false;
+    return this.scoring || this.listWanted || this.scoringQueued() || this.store.itemsToScore(1, false).length > 0;
+  }
+
+  /** Whether a round that scores is to come: the new items (after a
+   * reaction, say), those of a sync, or of a source moved to Discover. */
+  private scoringQueued(): boolean {
+    return this.wanted || this.retry || this.moved.size > 0;
+  }
+
+  private makeList(): void {
+    this.listWanted = false;
     const day = localDate(clock.now());
     if (this.store.makePicks(day, this.random)) this.log(`discover: made the list of ${day}`);
-    return this.current();
   }
 
   /** Waits for the rounds running now (tests). */
@@ -384,11 +444,11 @@ export class Discover {
   }
 
   private async work(): Promise<void> {
-    while (this.wanted && !this.closed) {
-      this.wanted = false;
+    while ((this.wanted || this.listWanted || this.moved.size > 0) && !this.closed) {
       try {
         await this.round();
       } catch (error) {
+        this.listWanted = false; // made by the next sync, or the next view
         this.log(`discover failed: ${(error as Error)?.stack ?? error}`);
       }
     }
@@ -396,28 +456,62 @@ export class Discover {
 
   private async round(): Promise<void> {
     const claude = this.find();
-    const afterSync = this.afterSync;
-    this.afterSync = false;
+    const full = this.wanted;
+    const retry = this.retry;
+    const moved = [...this.moved];
+    this.wanted = false;
+    this.retry = false;
+    this.moved.clear();
     if (claude && this.draftAsked) await this.draft(claude);
-    if (claude) await this.score(claude, afterSync);
-    if (afterSync && !this.closed) this.today();
-    if (claude && !this.closed && this.suggestionDue()) await this.suggest(claude);
+    // A round for a source moved to Discover scores its items alone; any
+    // other scores all new items (and, after a sync, those left out).
+    const sources = full || this.listWanted ? null : moved;
+    let over = true;
+    if (claude) over = await this.score(claude, retry, sources);
+    else this.tried = null; // nothing is scored without Claude Code
+    if (this.closed) return;
+    if (!over) {
+      // Draft was pressed: it goes first, then the next round goes on
+      // scoring where this one stopped, and only then makes the list and
+      // suggests (Draft woke it).
+      this.retry ||= retry;
+      for (const id of moved) this.moved.add(id);
+      return;
+    }
+    if (this.listWanted && sources === null && !this.scoringQueued()) this.makeList();
+    if (full && claude && this.suggestionDue()) await this.suggest(claude);
   }
 
   private async ask(claude: string, model: string, system: string, prompt: string, seconds: number): Promise<string> {
     return askClaude(this.processes, claude, claudeArgs(model, system), prompt, seconds);
   }
 
-  /** Scores the new Discover items in batches, until none is left, a call
-   * fails, or a draft is asked for (it goes first). An item a call left out
-   * waits for the next sync (`retry`). Nothing without a profile. */
-  private async score(claude: string, retry: boolean): Promise<void> {
-    const tried = new Set<number>();
-    while (!this.closed && !this.draftAsked) {
+  /** Scores the new Discover items (of `sources` only, unless null) in
+   * batches, until none is left, a call fails, or a draft is asked for (it
+   * goes first). An item a call left out waits for the next sync (`retry`).
+   * Nothing without a profile. False when a draft interrupted it: the next
+   * round goes on with it; true when it is over. */
+  private async score(claude: string, retry: boolean, sources: number[] | null): Promise<boolean> {
+    const tried = this.tried ?? new Set<number>();
+    this.tried = null;
+    this.scoring = true;
+    try {
+      return await this.scoreBatches(claude, retry, sources, tried);
+    } finally {
+      this.scoring = false;
+    }
+  }
+
+  private async scoreBatches(claude: string, retry: boolean, sources: number[] | null, tried: Set<number>): Promise<boolean> {
+    while (!this.closed) {
+      if (this.draftAsked) {
+        this.tried = tried;
+        return false;
+      }
       const profile = this.store.profile();
-      if (!profile) return;
-      const batch = this.store.itemsToScore(SCORE_BATCH + tried.size, retry).filter((item) => !tried.has(item.id)).slice(0, SCORE_BATCH);
-      if (!batch.length) return;
+      if (!profile) return true;
+      const batch = this.store.itemsToScore(SCORE_BATCH + tried.size, retry, sources).filter((item) => !tried.has(item.id)).slice(0, SCORE_BATCH);
+      if (!batch.length) return true;
       for (const item of batch) tried.add(item.id);
       this.working = 'scoring';
       let answer = '';
@@ -430,7 +524,7 @@ export class Discover {
       } finally {
         this.working = null;
       }
-      if (this.closed) return; // stopped with the server; scored next time
+      if (this.closed) return true; // stopped with the server; scored next time
       // The profile changed while Claude scored (Save, Accept): the call was
       // about another profile, so it counts neither way, whether it worked or
       // failed. The items are scored again, with the profile as it is now;
@@ -444,7 +538,7 @@ export class Discover {
         this.store.notScored(batch.map((item) => item.id));
         this.error = `Scoring failed: ${failure.message}`;
         this.log(`discover: scoring ${batch.length} items failed: ${failure.message}`);
-        return;
+        return true;
       }
       const scores = parseScores(answer, batch.length);
       const missing: number[] = [];
@@ -457,10 +551,11 @@ export class Discover {
       this.log(`discover: scored ${scores.size} of ${batch.length} items${missing.length ? ` (${missing.length} left out, tried after the next sync)` : ''}`);
       if (!scores.size) {
         this.error = 'Scoring failed: the answer had no scores';
-        return;
+        return true;
       }
       this.error = '';
     }
+    return true;
   }
 
   /** Claude (Sonnet) drafts a profile from the knowledge repo, the

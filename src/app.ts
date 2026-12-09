@@ -150,7 +150,8 @@ export function createApp(deps: Deps): Hono {
 
   // Discover: the profile and its revision (also with none: a suggestion
   // made from another one says so), a suggestion waiting, what Claude does,
-  // and today's list once it is made (made: POST /api/discover makes it).
+  // and today's list once it is made (made: POST /api/discover makes it;
+  // preparing: it is made once Claude has scored what waits).
   function discoverState() {
     return {
       ...discover.snapshot(),
@@ -203,7 +204,8 @@ export function createApp(deps: Deps): Hono {
   app.post('/api/sync', async (c) => c.json(await syncer.run()));
 
   // Today's Discover list, made now when a sync has not made it yet: the
-  // page asks at the first view of the Discover tab that day.
+  // page asks at the first view of the Discover tab that day. While Claude
+  // scores, it answers preparing, and the list is made once scoring is over.
   app.post('/api/discover', (c) => c.json(discover.today()));
 
   // {url, tier: "following" (the default) or "discover"}.
@@ -230,10 +232,11 @@ export function createApp(deps: Deps): Hono {
     if (!source) return c.json({ error: 'No such source' }, 404);
     if (source.kind === ADDED) throw new ValidationError('Added holds the links added in the Feed; it stays in Following');
     store.setTier(source.id, tier);
-    // Its items not scored yet are scored. Nothing more: the day's list is
-    // made after a sync or by the Discover tab, and items an answer left out
-    // are tried again after the next sync, as always.
-    if (tier === 'discover') discover.wake();
+    // Its items not scored yet are scored, and nothing more: no other
+    // source's items, no suggestion; the day's list is made after a sync or
+    // by the Discover tab, and items an answer left out are tried again
+    // after the next sync, as always.
+    if (tier === 'discover') discover.scoreSource(source.id);
     else summarizer.wake(); // its new videos get their summaries
     return c.json({ ok: true });
   });

@@ -32,8 +32,9 @@ const state = {
   // score), the models, sources (how many in Discover), profile ({text,
   // updated_at, revision}), profileRevision (also with no profile),
   // suggestion (waiting to be accepted or dismissed), keepDays, and day,
-  // made and picks: today's list, once it is made.
-  discover: { claude: false, running: false, working: null, drafting: false, error: '', waiting: 0, scoreModel: '', profileModel: '', sources: 0, profile: null, profileRevision: 0, suggestion: null, keepDays: 7, day: '', made: false, picks: [] },
+  // made and picks: today's list, once it is made (preparing: the server
+  // makes it once Claude has scored what waits).
+  discover: { claude: false, running: false, working: null, drafting: false, error: '', waiting: 0, scoreModel: '', profileModel: '', sources: 0, profile: null, profileRevision: 0, suggestion: null, keepDays: 7, day: '', made: false, preparing: false, picks: [] },
   tab: 'following', // the Feed's tab: following | discover (kept in this browser)
   profileEdit: null, // Settings > Discover: the profile as typed, not saved yet
   addTier: 'following', // Settings > Sources: the tier of a source added
@@ -88,11 +89,11 @@ async function api(method, path, body) {
 
 // Loads the state. It has today's Discover list once it is made; while the
 // Discover feed shows, this makes it, at the first view of the day, with a
-// POST (a GET changes nothing). Not with `makeList` false: when the page
-// opens on a shared item or link, which shows first (fromShare()).
-async function load(makeList = true) {
+// POST (a GET changes nothing). Not while a shared item or link is being
+// shown (mayMakeList()), nor while the server prepares it.
+async function load() {
   const data = await api('GET', '/api/state');
-  const today = makeList && discoverShown() && !data.discover.made ? await api('POST', '/api/discover') : null;
+  const today = mayMakeList() && !data.discover.made && !data.discover.preparing ? await api('POST', '/api/discover') : null;
   state.sources = data.sources;
   state.items = data.items;
   state.discover = today ? { ...data.discover, ...today } : data.discover;
@@ -110,7 +111,14 @@ async function load(makeList = true) {
     state.readerStyle = savedStyle = data.readerStyle;
     applyReaderStyle();
   }
-  if (state.source && !state.sources.some((s) => s.id === state.source)) state.source = 0;
+  resetSource();
+}
+
+// The source Following is filtered by, unless it is gone or in Discover
+// now (moved on another device, say): then all sources, before any rows are
+// picked for it.
+function resetSource() {
+  if (state.source && !followingSources().some((s) => s.id === state.source)) state.source = 0;
 }
 
 // --- sync -----------------------------------------------------------------------------
@@ -189,7 +197,7 @@ async function watch() {
   if (watching) return;
   watching = true;
   try {
-    while (state.summaries.running || state.serverSyncing || state.saves.running || state.discover.running) {
+    while (state.summaries.running || state.serverSyncing || state.saves.running || state.discover.running || state.discover.preparing) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
       if (state.syncing || state.adding || state.link.adding) continue; // they load and render themselves
       await refresh();
@@ -216,10 +224,15 @@ async function refresh() {
   if (state.view === 'settings' && discoverSignature() !== profileBefore) renderDiscoverSettings();
 }
 
+// What the feed shows: its rows, the sources (the menu of Following, the
+// empty states) and what the Discover tab says without rows (the profile,
+// a suggestion, Claude Code, the day's list being made).
 function signature() {
   const row = (i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}.${i.reaction}.${i.save_state}`;
-  const { working, waiting, error, picks } = state.discover;
-  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:${working}:${waiting}:${error}:` +
+  const { working, waiting, error, picks, profileRevision, sources, suggestion, claude, day, made, preparing } = state.discover;
+  const discover = JSON.stringify([working, waiting, error, profileRevision, sources, suggestion?.id ?? null, claude, day, made, preparing]);
+  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:${discover}:` +
+    `${state.sources.map((s) => `${s.id}.${s.tier}`).join()}:` +
     `${state.items.map(row).join()}:${picks.map((i) => `${row(i)}.${i.rank}`).join()}`;
 }
 
@@ -290,10 +303,22 @@ function discoverShown() {
   return state.view === 'feed' && state.tab === 'discover';
 }
 
+// Shared items or links (#item=, #add=, from /share) being shown: until one
+// shows, nothing makes today's Discover list, which would come first (a
+// refresh, a view shown, the first load). Then the Discover feed makes it,
+// if it is what shows.
+let sharing = 0;
+
+// Whether today's list may be made now, if it is not yet.
+function mayMakeList() {
+  return discoverShown() && sharing === 0;
+}
+
 // The Discover feed came into view: today's list, made now when it is not
-// yet (the first view of the day).
+// yet (the first view of the day). While Claude scores, the server makes it
+// once scoring is over (preparing), and watch() shows it then.
 async function showDiscover() {
-  if (!discoverShown() || state.discover.made) return;
+  if (!mayMakeList() || state.discover.made || state.discover.preparing) return;
   try {
     Object.assign(state.discover, await api('POST', '/api/discover'));
   } catch (error) {
@@ -301,6 +326,7 @@ async function showDiscover() {
     return;
   }
   if (discoverShown()) render();
+  if (state.discover.preparing) watch();
 }
 
 // Where an item comes from: a link added by hand names its channel or site.
@@ -632,13 +658,24 @@ function leaveLinkField() {
   render();
 }
 
+// The address changed to a shared item or link: shown as at the start, and
+// nothing makes today's list until it is (sharing).
+async function fromShare() {
+  sharing++;
+  try {
+    await showShared();
+  } finally {
+    sharing--;
+  }
+}
+
 // Opened from /share (the server added what a phone shared): shows the
 // item, also one of Discover not in today's list, or puts the link in the
 // field of Following with why it could not be added, or waiting for Enter
 // when another site sent it. Anyone can make such an address, so showing
 // the item notes nothing (viewItem()). Done when it is shown; then the
 // Discover feed, if that is what shows, gets today's list (showDiscover()).
-async function fromShare() {
+async function showShared() {
   if (!location.hash) return;
   const params = new URLSearchParams(location.hash.slice(1));
   history.replaceState(null, '', location.pathname + location.search);
@@ -823,12 +860,12 @@ const HINT = 'f/d following/discover · j/k move · enter open · a add link · 
 
 function renderFeed() {
   if (state.tab === 'discover') return renderDiscover();
+  resetSource(); // before the rows: a source in Discover now has none here
   const items = visible();
   state.selected = Math.max(0, Math.min(state.selected, items.length - 1));
   const unreadHere = items.filter((i) => !i.read_at).length;
   linkInput.readOnly = state.link.adding;
   const menu = followingSources();
-  if (state.source && !menu.some((s) => s.id === state.source)) state.source = 0;
   const toolbar = h(
     'div',
     { class: 'toolbar' },
@@ -896,11 +933,15 @@ function renderDiscover() {
       h('p', { class: 'muted' }, discover.suggestion ? 'A draft is waiting in ' : 'Write one, or let Claude draft it from the knowledge repo, in ',
         settings('Settings › Discover'), discover.suggestion ? ': accept it, or change it after.' : '.'));
   } else {
+    // While Claude scores, the server makes the list once scoring is over
+    // (preparing), so it leaves out none of the items scored.
+    const { waiting, claude, preparing } = discover;
     body = h('div', { class: 'empty' },
-      h('p', {}, discover.waiting ? `Claude scores ${discover.waiting} new ${discover.waiting === 1 ? 'item' : 'items'} first.` : 'Nothing to pick today yet.'),
-      h('p', { class: 'muted' }, discover.waiting && discover.claude
-        ? 'The list is made once they are scored, after the next sync (r).'
-        : !discover.claude ? NO_CLAUDE_DISCOVER : 'New items come with each sync; the list is made after the first sync that brings some.'));
+      h('p', {}, waiting ? `Claude scores ${waiting} new ${waiting === 1 ? 'item' : 'items'} first.` : preparing ? 'Today’s list is being made.' : 'Nothing to pick today yet.'),
+      h('p', { class: 'muted' }, !claude ? NO_CLAUDE_DISCOVER
+        : preparing ? 'It is made as soon as Claude has scored the new items.'
+        : waiting ? 'The list is made once they are scored, after the next sync (r).'
+        : 'New items come with each sync; the list is made after the first sync that brings some.'));
   }
   // Mark all read marks the rows shown, so it is on only with some unread.
   const toolbar = h('div', { class: 'toolbar' },
@@ -1537,17 +1578,24 @@ try {
 }
 
 (async () => {
+  // A shared item or link (#item=, #add=) shows first: until it does,
+  // nothing makes today's Discover list, not this load nor a refresh that
+  // comes meanwhile (sharing); then the Discover feed does, if it shows.
+  const shared = Boolean(location.hash);
+  if (shared) sharing++;
   try {
-    // A shared item or link (#item=, #add=) shows first: today's Discover
-    // list is made only once the Discover feed shows (showDiscover()).
-    await load(!location.hash);
-  } catch (error) {
-    main.replaceChildren(h('p', { class: 'pad bad' }, error.message));
-    return;
+    try {
+      await load();
+    } catch (error) {
+      main.replaceChildren(h('p', { class: 'pad bad' }, error.message));
+      return;
+    }
+    setStatus(updated());
+    render();
+    if (shared) await showShared();
+  } finally {
+    if (shared) sharing--;
   }
-  setStatus(updated());
-  render();
-  await fromShare();
   addEventListener('hashchange', () => fromShare().then(showDiscover));
   showDiscover();
   watch();

@@ -20,6 +20,18 @@ const realSetInterval = globalThis.setInterval;
 let feed: TestFeed;
 let pages = 0;
 let pending = 0; // the page's requests not answered yet
+const held = new Map<string, { until: Promise<void>; release: () => void }>(); // requests ("GET /api/items/1") held back
+
+/** Holds the page's requests `request` back until release() is called. */
+function hold(request: string): () => void {
+  let release!: () => void;
+  const until = new Promise<void>((resolve) => { release = resolve; });
+  held.set(request, { until, release });
+  return () => {
+    held.delete(request);
+    release();
+  };
+}
 
 beforeEach(async (t) => {
   const dir = tempDir(t as unknown as { after: (fn: () => void) => void });
@@ -27,13 +39,15 @@ beforeEach(async (t) => {
 });
 
 afterEach(async () => {
+  for (const { release } of held.values()) release();
+  held.clear();
   await until(() => pending === 0);
   await feed.stop();
 });
 
-/** Waits until `done` is true, 3 s at most. */
-async function until(done: () => unknown): Promise<void> {
-  const end = Date.now() + 3000;
+/** Waits until `done` is true, 3 s (`ms`) at most. */
+async function until(done: () => unknown, ms = 3000): Promise<void> {
+  const end = Date.now() + ms;
   while (!done()) {
     if (Date.now() > end) throw new Error('timed out');
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -66,6 +80,7 @@ async function openPage(hash: string, tab = 'following'): Promise<Page> {
       requests.push(`${method} ${url}`);
       pending++;
       try {
+        await held.get(`${method} ${url}`)?.until;
         return await realFetch(new URL(url, base), { ...init, headers: { ...(init.headers as Record<string, string>), ...(method === 'GET' ? {} : { Origin: base }) } });
       } finally {
         pending--;
@@ -255,4 +270,92 @@ test('a suggestion too long to compare with the profile line by line is shown wh
   assert.match(page.main.querySelector('.suggestion')!.textContent!, /Too long to compare line by line/);
   assert.equal(page.main.querySelector('.suggestion pre.diff')!.textContent, long('new'));
   assert.equal(page.main.querySelector('.suggestion .removed'), null);
+});
+
+test('while a shared item is fetched, neither a refresh nor a view shown makes today’s list; the Discover feed does after', async () => {
+  const store = feed.feed.store;
+  const best = discoverItem('Best', 80);
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const day = localDate(clock.now());
+  const release = hold(`GET /api/items/${shared}`);
+  const page = await openPage(`#item=${shared}`, 'discover');
+  await until(() => page.requests.includes(`GET /api/items/${shared}`));
+  const before = page.requests.length;
+  refresh(page); // the window shown again
+  page.window.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: '1', ctrlKey: true })); // Ctrl+1: the feed
+  await until(() => page.requests.length > before && pending === 1); // all but the item held
+  assert.ok(!page.requests.includes('POST /api/discover'), page.requests.join('\n'));
+  assert.equal(store.dayMade(day), false);
+
+  release();
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => pending === 0);
+  assert.ok(!page.requests.includes('POST /api/discover'), 'the reader shows, not the Discover feed');
+  assert.equal(store.dayMade(day), false);
+  (page.main.querySelector('.reader-bar button') as HTMLElement).click(); // ← Feed: Discover shows
+  await until(() => page.main.querySelectorAll('.items .pick').length === 2);
+  assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared]);
+});
+
+test('a source picked in Following that moved to Discover elsewhere: refreshed, Following shows all sources and what is unread', async () => {
+  const store = feed.feed.store;
+  const source = (name: string) => store.addSource({ kind: 'feed', platform: null, site: `${name}.example`, title: name, url: `https://${name}.example/`, fetch_url: `https://${name}.example/feed` });
+  const article = (sourceId: number, title: string) => store.run(
+    "INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, ?, 'article', 'ready', ?, ?, ?, '<p>x</p>')",
+    [sourceId, title, title, `https://example.com/${encodeURIComponent(title)}`, clock.now()],
+  );
+  const [a, b] = [source('A'), source('B')];
+  article(a, 'From A');
+  article(b, 'From B');
+  const page = await openPage('');
+  const menu = () => page.main.querySelector<HTMLSelectElement>('select[aria-label="Source"]')!;
+  const titles = () => [...page.main.querySelectorAll('.items .item .title')].map((e) => e.textContent);
+  menu().value = String(b);
+  menu().dispatchEvent(new page.window.Event('change'));
+  assert.deepEqual(titles(), ['From B']);
+
+  store.setTier(b, 'discover'); // on another device
+  const before = page.requests.length;
+  refresh(page);
+  await until(() => page.requests.length > before && pending === 0);
+  assert.equal(menu().value, '0', 'All sources');
+  assert.deepEqual(titles(), ['From A']);
+  assert.doesNotMatch(page.main.textContent!, /Nothing unread/);
+});
+
+test('an empty Discover tab shows a profile saved in another session once refreshed', async () => {
+  const store = feed.feed.store;
+  store.addSource({ kind: 'feed', platform: null, site: 'pool.example', title: 'Pool', url: 'https://pool.example/', fetch_url: 'https://pool.example/feed' }, 'discover');
+  const page = await openPage('', 'discover');
+  await until(() => page.main.textContent!.includes('there is none yet'));
+  await until(() => pending === 0);
+
+  store.setProfile('- AI'); // in another session
+  const before = page.requests.length;
+  refresh(page);
+  await until(() => page.requests.length > before && pending === 0);
+  assert.doesNotMatch(page.main.textContent!, /there is none yet/);
+  assert.match(page.main.textContent!, /Nothing to pick today yet\./);
+});
+
+test('the Discover tab while Claude scores: today’s list is being made, and shows by itself once it is', async () => {
+  const store = feed.feed.store;
+  const pool = store.addSource({ kind: 'feed', platform: null, site: 'pool.example', title: 'Pool', url: 'https://pool.example/', fetch_url: 'https://pool.example/feed' }, 'discover');
+  const fresh = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, 'fresh', 'article', 'ready', 'Fresh', 'https://pool.example/fresh', ?, '<p>x</p>')",
+    [pool, clock.now()]).lastInsertRowid;
+  store.setProfile('- AI'); // by hand: nothing scores the new item yet
+  const scoreHold = path.join(path.dirname(feed.claude!), 'score-hold');
+  fs.writeFileSync(scoreHold, '');
+  const page = await openPage('', 'discover');
+  await until(() => page.main.textContent!.includes('It is made as soon as Claude has scored the new items.'));
+  assert.match(page.main.textContent!, /Claude scores 1 new item first\./);
+  assert.equal(store.dayMade(localDate(clock.now())), false);
+
+  fs.unlinkSync(scoreHold);
+  await feed.feed.discover.idle();
+  // The page looks again every 3 s while the list is being made.
+  await until(() => page.main.querySelectorAll('.items .pick').length === 1, 5000);
+  assert.deepEqual(store.picks(localDate(clock.now())).map((p) => p.id), [fresh]);
+  assert.ok(page.requests.filter((r) => r === 'POST /api/discover').length === 1, 'asked once; then it waited');
 });

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import { lineDiff } from '../app/diff.mjs';
 import {
   DRAFT_SYSTEM, MAX_REASON, PROFILE_MODEL, SCORE_MODEL, SCORE_SYSTEM, SUGGEST_SYSTEM, draftPrompt, frontMatter, parseScores, parseSuggestion,
-  readKnowledge, scorePrompt, scoreText, suggestPrompt,
+  profileText, readKnowledge, scorePrompt, scoreText, suggestPrompt,
 } from '../src/discover.ts';
 import { localDate, oneLine } from '../src/knowledge.ts';
 import { MAX_ATTEMPTS, MIGRATIONS, Store, clock, wildcard } from '../src/store.ts';
@@ -305,6 +305,18 @@ describe('reading Claude’s answers', () => {
     ]) assert.equal(parseScores(bad, 3).size, 0, bad);
   });
 
+  test('scores and drafts: a code fence whose lines end in CRLF counts as one ending in LF', () => {
+    const one = JSON.stringify([entry(1), entry(2)], null, 2);
+    const crlf = (text: string) => text.replace(/\n/g, '\r\n');
+    for (const good of [`\`\`\`json\n${one}\n\`\`\``, crlf(`\`\`\`json\n${one}\n\`\`\``), crlf(`\`\`\`json \n${one}\n  \`\`\`\n`), `\`\`\`json\r\n${one}\n\`\`\``]) {
+      assert.equal(parseScores(good, 3).size, 2, JSON.stringify(good));
+    }
+    for (const bad of [crlf(`\`\`\`\n${one}\n\`\`\``), crlf(`\`\`\`js\n${one}\n\`\`\``), crlf(`\`\`\`json\n${one}\n\`\`\`\nDone.`)]) {
+      assert.equal(parseScores(bad, 3).size, 0, JSON.stringify(bad));
+    }
+    assert.equal(profileText(crlf('```markdown\n## More of\n- Evals\n```')), crlf('## More of\n- Evals'));
+  });
+
   test('scores: a number given twice spoils the whole answer, also when the first is not as asked', () => {
     assert.equal(parseScores(JSON.stringify([entry(1, { score: 'bad' }), entry(1), entry(2)]), 3).size, 0);
     assert.equal(parseScores(JSON.stringify([entry(1), entry(2), entry(1, { reason: 'again' })]), 3).size, 0);
@@ -450,21 +462,36 @@ describe('tiers', () => {
     await feed.api('POST', '/api/sources', { url: letter('other'), tier: 'elsewhere' }, 400);
   });
 
-  test('moving a source to Discover has its items scored, and does nothing else: no list for the day, no tries again', async () => {
+  test('moving a source to Discover has its new items scored, and does nothing else: no other source’s, no suggestion, no list, no tries again', async () => {
     const store = feed.feed.store;
     store.setProfile('## More of\n- AI agents');
-    // An item of the pool an answer left out once: it waits for the next sync.
+    // Ten reactions from yesterday: a suggestion is due, at its own triggers.
+    const liked = store.addSource({ kind: 'feed', platform: null, site: 'liked.example', title: 'Liked', url: 'https://liked.example/', fetch_url: 'https://liked.example/feed' });
+    await later(-1, () => {
+      for (let n = 1; n <= 10; n++) {
+        const id = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, ?, 'article', 'ready', ?, 'https://liked.example/', ?, '<p>x</p>')",
+          [liked, `liked${n}`, `Liked ${n}`, clock.now()]).lastInsertRowid;
+        store.setReaction(id, 'like');
+      }
+    });
+    assert.equal(feed.feed.discover.suggestionDue(), true);
+    // Of another Discover source: an item an answer left out once (it waits
+    // for the next sync), and a new one (it waits for its own trigger).
     const pool = store.addSource({ kind: 'feed', platform: null, site: 'pool.example', title: 'Pool', url: 'https://pool.example/', fetch_url: 'https://pool.example/feed' }, 'discover');
     const left = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content, score_tries) VALUES (?, 'left', 'article', 'ready', 'Left out', 'https://pool.example/left', ?, '<p>x</p>', 1)",
+      [pool, clock.now()]).lastInsertRowid;
+    const other = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, 'other', 'article', 'ready', 'Other', 'https://pool.example/other', ?, '<p>x</p>')",
       [pool, clock.now()]).lastInsertRowid;
     const plain = await feed.api('POST', '/api/sources', { url: letter('plain') });
     await settled();
     assert.deepEqual(roles(), []);
     await feed.api('POST', `/api/sources/${plain.source.id}/tier`, { tier: 'discover' });
-    await settled();
-    assert.deepEqual(roles(), ['score']);
-    assert.deepEqual(sent('score-prompt').items.map((i: any) => i.title), ['Fifth', 'Fourth', 'Third'], 'its items, not the one left out');
-    assert.deepEqual(store.query('SELECT score, score_tries FROM items WHERE id = ?', [left]), [{ score: null, score_tries: 1 }]);
+    const state = await settled();
+    assert.deepEqual(roles(), ['score'], 'no suggestion');
+    assert.deepEqual(sent('score-prompt').items.map((i: any) => i.title), ['Fifth', 'Fourth', 'Third'], 'its items alone');
+    assert.deepEqual(store.query('SELECT id, score, score_tries FROM items WHERE id IN (?, ?) ORDER BY id', [left, other]),
+      [{ id: left, score: null, score_tries: 1 }, { id: other, score: null, score_tries: 0 }]);
+    assert.equal(state.discover.suggestion, null);
     assert.equal(store.dayMade(localDate(clock.now())), false, 'the list is made after a sync, or when the Discover tab shows');
     assert.deepEqual(store.picks(localDate(clock.now())), []);
   });
@@ -604,6 +631,77 @@ describe('scoring and the day’s list', () => {
     assert.equal(state.discover.profileRevision, revision);
   });
 
+  /** A Discover source, and `count` new items of it, not scored, the first
+   * published first (the last is scored first). */
+  function pool(count: number, scored: { title: string; score: number }[] = []): { source: number; ids: number[] } {
+    const store = feed.feed.store;
+    const source = store.addSource({ kind: 'feed', platform: null, site: 'pool.example', title: 'Pool', url: 'https://pool.example/', fetch_url: 'https://pool.example/feed' }, 'discover');
+    for (const { title, score } of scored) {
+      store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content, score, reason, fits_profile, scored_at) VALUES (?, ?, 'article', 'ready', ?, 'https://pool.example/', ?, '<p>x</p>', ?, 'Why', 1, ?)",
+        [source, title, title, clock.now() - 3600, score, clock.now() - 3600]);
+    }
+    const ids = Array.from({ length: count }, (_, n) => store.run(
+      "INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, content) VALUES (?, ?, 'article', 'ready', ?, 'https://pool.example/', ?, ?, '<p>x</p>')",
+      [source, `item${n}`, `Item ${n}`, clock.now() - DAY + n, clock.now()],
+    ).lastInsertRowid);
+    return { source, ids };
+  }
+
+  const answer = (scores: number[]) => JSON.stringify(scores.map((score, i) => ({ id: i + 1, score, reason: `Scored ${score}`, fits_profile: true })));
+
+  test('after a sync, the list is made once the scoring round is over, also when Draft comes in between', async () => {
+    const store = feed.feed.store;
+    store.setProfile(PROFILE);
+    const { ids } = pool(11);
+    const day = localDate(clock.now());
+    fs.writeFileSync(path.join(bin, 'score'), answer(Array(10).fill(30))); // the first ten
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    feed.feed.discover.wake(true); // as a sync does
+    await until(() => fs.existsSync(path.join(bin, 'score-prompt')));
+    await feed.api('POST', '/api/profile/draft'); // pressed while Claude scores the first ten
+    fs.writeFileSync(path.join(bin, 'draft-hold'), '');
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    await until(() => fs.existsSync(path.join(bin, 'draft-prompt')));
+    assert.equal(store.dayMade(day), false, 'not while one item waits to be scored');
+    assert.equal((await feed.api('GET', '/api/discover')).preparing, true);
+    fs.writeFileSync(path.join(bin, 'score'), answer([100])); // the eleventh
+    fs.unlinkSync(path.join(bin, 'draft-hold'));
+    const state = await settled();
+    assert.deepEqual(roles(), ['score', 'draft', 'score']);
+    assert.deepEqual(sent('score-prompt').items.map((i: any) => i.title), ['Item 0'], 'the one left, once');
+    assert.deepEqual(state.discover.picks.map((p: any) => [p.id, p.score]), [[ids[0], 100], ...ids.slice(3).reverse().map((id) => [id, 30])]);
+    assert.equal(state.discover.preparing, false);
+  });
+
+  test('asked for while Claude scores, today’s list is made once scoring is over: the view hears it is being prepared', async () => {
+    const store = feed.feed.store;
+    store.setProfile(PROFILE); // by hand here: nothing scores yet
+    pool(3, [{ title: 'Earlier', score: 50 }]);
+    const day = localDate(clock.now());
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    // New items wait, and no round would score them: the view's POST has
+    // them scored, and the list waits for that.
+    const first = await feed.api('POST', '/api/discover');
+    assert.deepEqual([first.made, first.preparing, first.picks], [false, true, []]);
+    await until(() => fs.existsSync(path.join(bin, 'score-prompt')));
+    const again = await feed.api('POST', '/api/discover'); // while Claude scores
+    assert.deepEqual([again.made, again.preparing], [false, true]);
+    assert.equal((await feed.api('GET', '/api/state')).discover.preparing, true);
+    assert.equal(store.dayMade(day), false);
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    const state = await settled();
+    assert.deepEqual(roles(), ['score']);
+    assert.deepEqual(state.discover.picks.map((p: any) => [p.title, p.score]), [['Item 2', 90], ['Item 1', 85], ['Item 0', 80], ['Earlier', 50]]);
+    assert.deepEqual([state.discover.made, state.discover.preparing], [true, false]);
+
+    // Nothing to score: made at once, as before.
+    await later(1, async () => {
+      const made = await feed.api('POST', '/api/discover');
+      assert.equal(made.preparing, false);
+      assert.equal(made.made, false, 'nothing left to pick');
+    });
+  });
+
   test('the list is made at the first view of a day (a POST), and not again; a GET or HEAD changes nothing', async () => {
     await feed.api('POST', '/api/profile', { text: PROFILE });
     fs.writeFileSync(path.join(bin, 'score'), JSON.stringify([1, 2, 3].map((id) => ({ id, score: 95 - 5 * id, reason: `Reason ${id}`, fits_profile: true }))));
@@ -623,7 +721,7 @@ describe('scoring and the day’s list', () => {
       assert.deepEqual((await feed.api('GET', '/api/discover')).picks, [], 'nor by a GET');
       assert.equal((await request(feed.port, 'HEAD', '/api/discover')).status, 200);
       assert.deepEqual(store.picks(day), [], 'a prefetch fixes nothing');
-      assert.deepEqual(await feed.api('GET', '/api/discover'), { day, made: false, picks: [] });
+      assert.deepEqual(await feed.api('GET', '/api/discover'), { day, made: false, preparing: false, picks: [] });
       assert.deepEqual([first.made, (await feed.api('GET', '/api/state')).discover.made, store.dayMade(day)], [true, false, false]);
       const made = await feed.api('POST', '/api/discover');
       assert.deepEqual([made.day, made.made, made.picks.map((p: any) => p.title)], [day, true, ['Next 2', 'Next 1']], 'yesterday’s items are not picked again');

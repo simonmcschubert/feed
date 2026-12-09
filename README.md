@@ -126,7 +126,8 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 - **Feed**, in two tabs (`f` and `d`):
   - **Following**: new items from the Following sources and the links added
     by hand, newest first. **Unread** and **All** switch what is shown; the
-    menu next to them shows one source. Items stay unread until marked read.
+    menu next to them shows one source (all again when it moves to Discover,
+    also on another device). Items stay unread until marked read.
   - **Discover**: today's ten picks from the Discover sources, each with
     Claude's score and reason (see [Discover](#discover)).
 - **Add a link**, at the top of the Feed: adds one video or article (see
@@ -415,11 +416,20 @@ day, chosen against an interest profile, and the list ends there.
   other form (a reason longer than 120 characters as written, say), is tried
   again after the next sync, three times in all. A call made while the
   profile changed counts neither way: its items are scored again with the
-  new profile. A source moved to Discover has its items scored at once.
-  Without a profile nothing is scored, and the Discover tab says so.
+  new profile. A source moved to Discover has its new items scored at once,
+  and nothing more happens then: no other source's items, no suggestion, no
+  list. Without a profile nothing is scored, and the Discover tab says so.
 - **The day's list** is made at the first look at the Discover tab that day
   (the server's local time), or after a sync if there is none yet; not by
-  moving a source, nor by a shared item or link, which shows first. It has
+  moving a source, nor by a shared item or link, which shows first (also
+  when the page refreshes, or another view is picked, before it shows).
+  Either way only once scoring is over: while Claude scores, or new items
+  wait to be scored, the Discover tab says the list is being made, and it
+  is made when the last batch is in, also when **Draft profile** or a
+  changed profile came in between. Without a profile or Claude Code nothing
+  can be scored, and the list is made from what was scored before; a failed
+  call ends scoring until the next sync, and the list is made from what is
+  scored. It has
   the nine highest-scoring Discover items of the last seven days that are
   not read, reacted to, saved or in an earlier day's list. Then comes one
   **Wildcard**, so the list does not narrow down to the profile: at random,
@@ -555,7 +565,7 @@ list (the page makes it with a `POST`, so a prefetch cannot fix it), and an
 item named in the page's address (as `/share` sends it, and as another
 website could) is shown without counting as opened, so it asks Claude for
 no summary, and it makes no day's list: that waits until the Discover tab
-itself shows.
+itself shows, also when a refresh or a key comes before the item does.
 
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address

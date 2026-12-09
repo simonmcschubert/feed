@@ -1185,13 +1185,16 @@ export class Store {
     ' AND i.score IS NULL AND i.score_tries < ? AND i.read_at IS NULL AND i.added_at > ?';
 
   /** The newest Discover items to score, with what Claude is given; those
-   * an answer left out before only when `retry` (after a sync). */
-  itemsToScore(limit: number, retry = true): ScoreItem[] {
+   * an answer left out before only when `retry` (after a sync); of the
+   * sources `sources` only, unless null (all). */
+  itemsToScore(limit: number, retry = true, sources: number[] | null = null): ScoreItem[] {
+    if (sources && !sources.length) return [];
+    const only = sources ? ` AND i.source_id IN (${sources.map(() => '?').join(', ')})` : '';
     const rows = this.query<Omit<ScoreItem, 'transcript'> & { transcript: string | null }>(
       'SELECT i.id, i.kind, i.title, i.published, COALESCE(i.source_name, so.title) AS source,' +
         ' i.content, i.description, (SELECT transcript FROM videos WHERE item_id = i.id) AS transcript' +
-        ` ${Store.TO_SCORE} AND (? OR i.score_tries = 0) ORDER BY i.added_at DESC, COALESCE(i.published, 0) DESC, i.id DESC LIMIT ?`,
-      [MAX_ATTEMPTS, clock.now() - DISCOVER_DAYS * 86400, retry ? 1 : 0, limit],
+        ` ${Store.TO_SCORE} AND (? OR i.score_tries = 0)${only} ORDER BY i.added_at DESC, COALESCE(i.published, 0) DESC, i.id DESC LIMIT ?`,
+      [MAX_ATTEMPTS, clock.now() - DISCOVER_DAYS * 86400, retry ? 1 : 0, ...(sources ?? []), limit],
     );
     return rows.map((row) => ({ ...row, transcript: row.transcript ? JSON.parse(row.transcript) : null }));
   }
