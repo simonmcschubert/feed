@@ -112,13 +112,16 @@ export function oneLine(text: string): string {
 
 /** Tags as the contract wants them: lowercase, one line, short, at most
  * MAX_TAGS, no repeats. */
+const TAG_SHAPE = /^[\p{L}\p{N}][\p{L}\p{N} .+#&'-]*$/u;
+
 export function cleanTags(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const tags: string[] = [];
   for (const raw of value) {
     if (typeof raw !== 'string') continue;
     const tag = oneLine(raw).toLowerCase();
-    if (!tag || Array.from(tag).length > MAX_TAG_CHARS || tags.includes(tag)) continue;
+    // Keywords only: letters, digits, spaces and a few marks (c++, c#, r&d).
+    if (!TAG_SHAPE.test(tag) || Array.from(tag).length > MAX_TAG_CHARS || tags.includes(tag)) continue;
     tags.push(tag);
     if (tags.length === MAX_TAGS) break;
   }
@@ -149,7 +152,10 @@ export function parseTopicAnswer(answer: string, topics: string[]): { topic: str
 /** A summary as the file holds it: headings at ### and lower, so the file
  * has exactly two ## sections. */
 export function summaryForFile(summary: string): string {
-  return summary.trim().replace(/^ {0,3}#{1,2}(?=[ \t]|$)/gm, '###');
+  let text = summary.trim().replace(/^ {0,3}#{1,2}(?=[ \t]|$)/gm, '###');
+  // A code block left open would take in the ## Source text heading.
+  if ((text.match(/^ {0,3}(```|~~~)/gm) ?? []).length % 2) text += '\n```';
+  return text;
 }
 
 /** A transcript as paragraphs that start with their time, as in [4:05]. */

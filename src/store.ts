@@ -717,17 +717,17 @@ export class Store {
     });
   }
 
-  /** The saves to try now, the first asked first: those waiting, and those
-   * failed fewer than MAX_ATTEMPTS times. */
-  savesToDo(): number[] {
+  /** The saves to try now, the first asked first: those waiting, and (after
+   * a sync) those failed fewer than MAX_ATTEMPTS times. */
+  savesToDo(retryFailed = true): number[] {
     return this.query<{ item_id: number }>(
-      "SELECT item_id FROM saves WHERE state = 'waiting' OR (state = 'failed' AND attempts < ?) ORDER BY asked_at, item_id",
-      [MAX_ATTEMPTS],
+      "SELECT item_id FROM saves WHERE state = 'waiting' OR (? AND state = 'failed' AND attempts < ?) ORDER BY asked_at, item_id",
+      [retryFailed ? 1 : 0, MAX_ATTEMPTS],
     ).map((r) => r.item_id);
   }
 
   waitingSaves(): number {
-    return this.savesToDo().length;
+    return this.savesToDo(true).length;
   }
 
   /** Everything saving an item needs; null when it is no longer to be saved. */
@@ -793,13 +793,13 @@ export class Store {
   }
 
   /** Deletes items read before `before`; keeps the seen markers. An item
-   * waiting to be saved, or being saved, stays until it is; reactions stay
-   * (they are not items'). */
+   * waiting to be saved, being saved, or failed but tried again after the
+   * next sync stays until it is saved; reactions stay (they are not items'). */
   prune(before: number): number {
     const ids = this.query<{ id: number }>(
       "SELECT id FROM items WHERE read_at IS NOT NULL AND read_at < ? AND state != 'seen'" +
-        " AND id NOT IN (SELECT item_id FROM saves WHERE state IN ('waiting', 'saving'))",
-      [before],
+        " AND id NOT IN (SELECT item_id FROM saves WHERE state IN ('waiting', 'saving') OR (state = 'failed' AND attempts < ?))",
+      [before, MAX_ATTEMPTS],
     ).map((r) => r.id);
     this.transaction(() => {
       for (const id of ids) {

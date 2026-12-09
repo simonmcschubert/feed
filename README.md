@@ -280,16 +280,19 @@ Saving an item, one at a time:
 2. Claude (Haiku 5.5, `claude-haiku-5-5`) picks its topic, one of the topic
    folders of the knowledge repo (`Other` when none fits or the answer is
    not one of them), and two to six lowercase tags.
-3. Feed pulls its clone of the repo (`git pull --rebase --autostash`, after
-   cloning it the first time) and writes `<Topic>/<date> <title>.md`, with
+3. Feed resets its clone to the repo's `main` on GitHub (`git fetch`,
+   `git reset --hard`, `git clean`; it clones it the first time), so a save
+   that failed halfway leaves nothing behind. The clone is Feed's own: never
+   point `FEED_KNOWLEDGE_DIR` at a checkout you work in. It writes
+   `<Topic>/<date> <title>.md`, with
    front matter (title, kind, source, url, published, saved, topic, tags,
    auto, note, template, origin), the summary under `## Summary`, and the
    transcript (in paragraphs with their times, `[4:05]`) or the article (as
    Markdown) under `## Source text`.
 4. It runs the repo's `scripts/index.mjs`, which updates its `README.md`,
    commits the two files (`Save "<title>"`, or `Auto-save "<title>"`) and
-   pushes. When the push is refused because the repo moved on, it pulls and
-   pushes once more.
+   pushes. When the push is refused because the repo moved on, it resets to
+   the new `main`, writes the file and the index again and pushes once more.
 
 Anthropic receives what Claude gets: for an article, its text, title,
 source and date and the template; for the topic, the item's kind, title,
@@ -310,7 +313,7 @@ reaction stays.
 | Setting | |
 | --- | --- |
 | `FEED_KNOWLEDGE_REMOTE` (`--knowledge-remote`) | The repo cloned at the first save, default `git@github.com:simonmcschubert/knowledge.git`; with `--dev` none |
-| `FEED_KNOWLEDGE_DIR` (`--knowledge-dir`) | The clone Feed writes to, default `~/.local/state/feed/knowledge` (in the data directory) |
+| `FEED_KNOWLEDGE_DIR` (`--knowledge-dir`) | The clone Feed writes to, default `~/.local/state/feed/knowledge` (in the data directory); Feed resets it before each save |
 
 ![Reader, a video saved to the knowledge repo, with its note](docs/reader-video-light.png)
 

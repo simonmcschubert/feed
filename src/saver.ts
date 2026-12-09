@@ -67,6 +67,7 @@ export function topicPrompt(job: Pick<SaveJob, 'kind' | 'title' | 'source'>, sum
 export class Saver {
   private loop: Promise<void> | null = null;
   private wanted = false;
+  private retry = false; // the next round tries failed saves again (once per sync)
   private closed = false;
   private processes = new Processes();
   working: number | null = null; // the item being saved
@@ -99,9 +100,10 @@ export class Saver {
     };
   }
 
-  wake(): void {
+  wake(retryFailed = false): void {
     if (this.closed) return;
     this.wanted = true;
+    if (retryFailed) this.retry = true;
     if (!this.loop) {
       this.loop = this.work().finally(() => {
         this.loop = null;
@@ -134,9 +136,11 @@ export class Saver {
   private async round(): Promise<void> {
     const claude = this.summarizer.find();
     if (!claude) return; // they wait; Settings says why
+    const retry = this.retry;
+    this.retry = false;
     const tried = new Set<number>();
     while (!this.closed) {
-      const id = this.store.savesToDo().find((next) => !tried.has(next));
+      const id = this.store.savesToDo(retry).find((next) => !tried.has(next));
       if (id === undefined) return;
       tried.add(id);
       const job = this.store.saveJob(id);
@@ -210,15 +214,7 @@ export class Saver {
       ({ topic, tags } = parseTopicAnswer(answer, topics));
       this.store.saveFixed(job.id, { topic, tags });
     }
-    let file = job.path;
-    if (!file) {
-      fs.mkdirSync(path.join(dir, topic), { recursive: true });
-      file = `${topic}/${itemFileName(path.join(dir, topic), saved, job.title)}`;
-      this.store.saveFixed(job.id, { path: file });
-    }
-
-    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
-    fs.writeFileSync(path.join(dir, file), itemFile({
+    const content = itemFile({
       title: job.title,
       kind: job.kind,
       source: job.source,
@@ -232,13 +228,31 @@ export class Saver {
       template,
       summary,
       sourceText: job.kind === 'video' && job.transcript ? transcriptText(job.transcript) : htmlToMarkdown(job.content ?? ''),
-    }));
-    await this.run(process.execPath, ['scripts/index.mjs'], dir, 'scripts/index.mjs');
-    await this.git(['add', '--', file, 'README.md'], dir);
-    if ((await this.git(['diff', '--cached', '--quiet'], dir, { check: false })).code !== 0) {
-      await this.git(['commit', '--quiet', '-m', `${job.auto ? 'Auto-save' : 'Save'} "${oneLine(job.title)}"`], dir);
+    });
+
+    // Written on top of the remote's main; when someone pushed first, once
+    // more on top of theirs (the index is made again, so it never conflicts).
+    let file = job.path;
+    for (let attempt = 1; ; attempt++) {
+      if (!file || !this.ours(dir, file, content)) {
+        fs.mkdirSync(path.join(dir, topic), { recursive: true });
+        file = `${topic}/${itemFileName(path.join(dir, topic), saved, job.title)}`;
+        this.store.saveFixed(job.id, { path: file });
+      }
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), content);
+      await this.run(process.execPath, ['scripts/index.mjs'], dir, 'scripts/index.mjs');
+      await this.git(['add', '--all'], dir); // the clone was clean: just this item and the index
+      if ((await this.git(['diff', '--cached', '--quiet'], dir, { check: false })).code !== 0) {
+        await this.git(['commit', '--quiet', '-m', `${job.auto ? 'Auto-save' : 'Save'} "${oneLine(job.title)}"`], dir);
+      }
+      await hooks.beforePush?.(dir);
+      const pushed = await this.git(['push', '--quiet'], dir, { check: false });
+      if (pushed.code === 0) break;
+      if (attempt === 2) throw new SaveError(`git push failed: ${gitReason(pushed)}`);
+      this.log(`knowledge: push failed (${gitReason(pushed)}); saving again on top of the remote`);
+      await this.reset(dir);
     }
-    await this.push(dir);
     this.store.saveDone(job.id, file, summary);
     return file;
   }
@@ -252,11 +266,21 @@ export class Saver {
     }
   }
 
-  /** The clone, up to date: cloned when missing, pulled otherwise. */
+  /** Whether the file at `file` is free for this item: missing, or this
+   * item's own (from an earlier try), not another item of the same name. */
+  private ours(dir: string, file: string, content: string): boolean {
+    const full = path.join(dir, file);
+    if (!fs.existsSync(full)) return true;
+    const head = (text: string) => text.split('\n## Summary')[0].replace(/^(tags|topic|note|template|auto):.*$/gm, '');
+    return head(fs.readFileSync(full, 'utf8')) === head(content);
+  }
+
+  /** The clone, up to date: cloned when missing, reset to the remote's main
+   * otherwise. */
   private async clone(): Promise<string> {
     const { dir, remote } = this.config;
     if (fs.existsSync(path.join(dir, '.git'))) {
-      await this.pull(dir);
+      await this.reset(dir);
     } else {
       if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new SaveError(`${dir} is not a clone of the knowledge repo`);
       if (!remote) throw new SaveError('There is no knowledge repo to save to: set FEED_KNOWLEDGE_REMOTE');
@@ -268,22 +292,13 @@ export class Saver {
     return dir;
   }
 
-  private async pull(dir: string): Promise<void> {
-    const ran = await this.git(['pull', '--rebase', '--autostash', '--quiet'], dir, { check: false });
-    if (ran.code === 0) return;
-    await this.git(['rebase', '--abort'], dir, { check: false });
-    throw new SaveError(`git pull failed: ${gitReason(ran)}`);
-  }
-
-  /** Pushes; when that is refused (someone pushed first), pulls and tries
-   * once more. */
-  private async push(dir: string): Promise<void> {
-    await hooks.beforePush?.(dir);
-    const first = await this.git(['push', '--quiet'], dir, { check: false });
-    if (first.code === 0) return;
-    this.log(`knowledge: push failed (${gitReason(first)}); pulling and pushing again`);
-    await this.pull(dir);
-    await this.git(['push', '--quiet'], dir);
+  /** Feed owns its clone: each save starts from the remote's main, so a save
+   * that failed halfway leaves nothing behind for the next one. */
+  private async reset(dir: string): Promise<void> {
+    const fetched = await this.git(['fetch', '--quiet', 'origin'], dir, { check: false });
+    if (fetched.code !== 0) throw new SaveError(`git fetch failed: ${gitReason(fetched)}`);
+    await this.git(['reset', '--quiet', '--hard', '@{upstream}'], dir);
+    await this.git(['clean', '--quiet', '--force', '-d'], dir);
   }
 
   private async git(args: string[], cwd: string, options: { seconds?: number; check?: boolean } = {}): Promise<Ran> {

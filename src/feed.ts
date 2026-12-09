@@ -38,7 +38,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
   summarizer.after = () => saver.wake(); // a video's summary may be what a save waits for
   const syncer = new Syncer(store, () => {
     summarizer.wake();
-    saver.wake();
+    saver.wake(true); // failed saves are tried again once per sync
   }, write);
   let guard: Guard | null = null;
   const app = createApp({

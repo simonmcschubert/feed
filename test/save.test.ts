@@ -2,6 +2,7 @@
 // disk stands in for GitHub) and Auto-save, with a stand-in for Claude Code.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
@@ -88,6 +89,17 @@ describe('reactions', () => {
 
     for (const body of [{}, { reaction: 'love' }, { reaction: 1 }]) await feed.api('POST', `/api/items/${Fifth.id}/reaction`, body, 400);
     await feed.api('POST', '/api/items/999/reaction', { reaction: 'like' }, 404);
+  });
+
+  test('a failed save keeps its item while it is tried again after syncs; failed saves wait for a sync', async () => {
+    const { Fifth, Fourth } = await articles();
+    const store = feed.feed.store;
+    store.run("INSERT INTO saves (item_id, state, auto, asked_at, attempts) VALUES (?, 'failed', 0, 0, 1)", [Fifth.id]);
+    store.run("INSERT INTO saves (item_id, state, auto, asked_at, attempts) VALUES (?, 'failed', 0, 0, ?)", [Fourth.id, MAX_ATTEMPTS]);
+    store.run('UPDATE items SET read_at = 1 WHERE id IN (?, ?)', [Fifth.id, Fourth.id]);
+    assert.equal(store.prune(clock.now()), 1, 'only the one given up is deleted');
+    assert.deepEqual(store.savesToDo(false), [], 'not between syncs (a summary finishing wakes the saver too)');
+    assert.deepEqual(store.savesToDo(true), [Fifth.id]);
   });
 
   test('reactions stay when read items are deleted; an item waiting to be saved stays too', async () => {
@@ -247,7 +259,9 @@ describe('saving to knowledge', () => {
     let pushed = 0;
     hooks.beforePush = () => {
       if (pushed++) return;
-      fs.writeFileSync(path.join(other, 'Other', `${today()} From elsewhere.md`), '---\ntitle: "From elsewhere"\n---\n');
+      // Same topic and day as Fifth, so both add the same line of the index.
+      fs.writeFileSync(path.join(other, 'AI', `${today()} From elsewhere.md`), `---\ntitle: "From elsewhere"\nkind: article\nsaved: ${today()}\ntopic: AI\ntags: []\nauto: false\norigin: feed\n---\n\n# From elsewhere\n`);
+      execFileSync(process.execPath, ['scripts/index.mjs'], { cwd: other }); // README.md changes on both sides
       git(['add', '-A'], other);
       git(['commit', '--quiet', '-m', 'Save "From elsewhere"'], other);
       git(['push', '--quiet'], other);
@@ -259,7 +273,24 @@ describe('saving to knowledge', () => {
     assert.equal((await item(Fifth.id)).save_state, 'saved');
     assert.deepEqual(knowledgeLog(bare).slice(0, 2), ['Feed Test: Save "Fifth"', 'Feed Test: Save "From elsewhere"']);
     assert.ok(knowledgeFile(bare, `AI/${today()} Fifth.md`));
+    const readme = knowledgeFile(bare, 'README.md')!;
+    assert.ok(readme.includes('Fifth') && readme.includes('From elsewhere'), 'the index lists both');
     assert.ok(feed.logs.some((line) => line.startsWith('knowledge: push failed')), feed.logs.join('\n'));
+  });
+
+  test('a save starts from the remote: what a failed save left in the clone is not committed', async () => {
+    const { Fifth, Fourth } = await articles();
+    await feed.api('POST', `/api/items/${Fifth.id}/save`, {});
+    await feed.saved();
+    const clone = feed.feed.saver.config.dir;
+    // As a save that failed after writing its file: the index would list it.
+    fs.writeFileSync(path.join(clone, 'AI', `${today()} Left over [draft].md`), `---\ntitle: "Left over"\nkind: article\nsaved: ${today()}\ntopic: AI\ntags: []\nauto: false\norigin: feed\n---\n\n# Left over\n`);
+    await feed.api('POST', `/api/items/${Fourth.id}/save`, {});
+    await feed.saved();
+    assert.equal((await item(Fourth.id)).save_state, 'saved');
+    const files = git(['--git-dir', bare, 'ls-tree', '--name-only', 'main', 'AI/']).split('\n');
+    assert.deepEqual(files, ['AI/.gitkeep', `AI/${today()} Fifth.md`, `AI/${today()} Fourth.md`]);
+    assert.ok(!knowledgeFile(bare, 'README.md')!.includes('Left over'), 'the index lists only committed files');
   });
 
   test('a failed save says why, is tried after the next syncs three times in all, then when Save is pressed again', async () => {
@@ -294,7 +325,7 @@ describe('saving to knowledge', () => {
     const files = git(['--git-dir', bare, 'ls-tree', '--name-only', 'main', 'AI/']).split('\n');
     assert.deepEqual(files, ['AI/.gitkeep', `AI/${today()} Fifth.md`], 'one file, at the place picked first');
     assert.ok(knowledgeFile(bare, `AI/${today()} Fifth.md`)!.includes('\nnote: "Second"\n'));
-    assert.deepEqual(knowledgeLog(bare).slice(0, 2), ['Feed Test: Save "Fifth"', 'Feed Test: Save "Fifth"']);
+    assert.equal(knowledgeLog(bare).filter((line) => line === 'Feed Test: Save "Fifth"').length, 1, 'the refused tries left no commits behind');
   });
 
   test('an article summary that fails ends the save, which is tried again after the next sync', async () => {
