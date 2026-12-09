@@ -1324,6 +1324,13 @@ textarea {
     padding-left: calc(2.6 * 14px + 20px);
   }
 
+  /* Under the reason, lined up with the title. */
+  .pick .reactions {
+    order: 2;
+    width: auto;
+    margin-left: calc(2.6 * 14px + 20px);
+  }
+
   .discover-day {
     order: 1;
     flex-basis: 100%;

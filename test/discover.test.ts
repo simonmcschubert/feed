@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, test } from 'node:test';
 import { lineDiff } from '../app/diff.mjs';
 import {
-  PROFILE_MODEL, SCORE_MODEL, frontMatter, parseScores, parseSuggestion, readKnowledge, scorePrompt,
+  MAX_REASON, PROFILE_MODEL, SCORE_MODEL, frontMatter, parseScores, parseSuggestion, readKnowledge, scorePrompt,
 } from '../src/discover.ts';
 import { localDate } from '../src/knowledge.ts';
 import { MAX_ATTEMPTS, Store, clock, wildcard } from '../src/store.ts';
@@ -180,7 +180,7 @@ describe('reading Claude’s answers', () => {
     const scores = parseScores(answer, 10);
     assert.deepEqual([...scores.keys()], [1, 7]);
     assert.deepEqual(scores.get(1), { score: 80, reason: 'Hands-on look at evals', fits: true });
-    assert.equal(Array.from(scores.get(7)!.reason).length, 120);
+    assert.equal(Array.from(scores.get(7)!.reason).length, MAX_REASON);
     assert.ok(scores.get(7)!.reason.endsWith('…'));
     assert.equal(parseScores('No JSON here', 3).size, 0);
     assert.equal(parseScores('{"id": 1}', 3).size, 0);

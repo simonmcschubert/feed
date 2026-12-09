@@ -9,6 +9,9 @@ template of one's own. A single video or article can be added by hand, or
 shared from a phone, and is summarized at once. Each item can get a 👍 or
 👎, and **Save** files it, with a summary and its whole text, into the
 private [knowledge](https://github.com/simonmcschubert/knowledge) repo.
+Sources are either followed (every item) or in **Discover**, a bigger pool
+from which Claude picks the ten best items a day against an interest
+profile of one's own (see [Discover](#discover)).
 
 Feed runs all the time on a home server (minis-1) and is opened over
 [Tailscale](https://tailscale.com/), from the Omarchy laptop or any other
@@ -120,9 +123,12 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 
 ## Use
 
-- **Feed**: new items from all sources, newest first. **Unread** and **All**
-  switch what is shown; the menu next to them shows one source. Items stay
-  unread until marked read.
+- **Feed**, in two tabs (`f` and `d`):
+  - **Following**: new items from the Following sources and the links added
+    by hand, newest first. **Unread** and **All** switch what is shown; the
+    menu next to them shows one source. Items stay unread until marked read.
+  - **Discover**: today's ten picks from the Discover sources, each with
+    Claude's score and reason (see [Discover](#discover)).
 - **Add a link**, at the top of the Feed: adds one video or article (see
   [Add a link](#add-a-link)).
 - **Reader**: opens an article. It shows what was removed (for example
@@ -134,7 +140,8 @@ From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 - **👍 / 👎 / Save**, on each item in the feed and in the reader: like or
   dislike it, or save it to the knowledge repo with a note on why it matters
   (see [Reactions and saving](#reactions-and-saving)).
-- **Settings**: add a source by its address, remove one, turn on summaries
+- **Settings**: add a source by its address to Following or Discover, move
+  one between them, remove one, edit the Discover profile, turn on summaries
   and write their templates, pick how the reader sets articles, and choose
   where videos and X links open on this device. **Reader** has four styles:
   Editorial serif (Source Serif text with Inter headings, the default),
@@ -151,6 +158,7 @@ shared links (see [From a phone](#from-a-phone)).
 | Key | |
 | --- | --- |
 | `Ctrl+1` / `Ctrl+2` | Feed / Settings |
+| `f` / `d` | The Feed's Following / Discover tab |
 | `j` / `k` (or `↓` / `↑`) | Next / previous item |
 | `a` | Add a link: `Enter` adds it, `Esc` leaves the field (also in the reader) |
 | `Enter` or `o` | Open the item in the reader: an article, or a video with its summary |
@@ -243,6 +251,11 @@ Paste an address in Settings:
 | A Substack or other site with an RSS or Atom feed | Finds the feed on the page, or at `/feed`, `/rss` and similar |
 | A beehiiv newsletter without a feed | Reads its posts from the site map |
 
+Next to the address, pick **Following** (the default: every item, newest
+first) or **Discover** (only the best ten a day, see [Discover](#discover));
+the menu next to each source in Settings moves it. The built-in Added stays
+in Following.
+
 A new source starts with its three newest items, so it does not fill the
 feed. After that, every sync adds what is new.
 
@@ -255,7 +268,7 @@ browser is told to load nothing else, so reading contacts no website. The
 sites see that the article was downloaded, not whether or when it was read.
 
 Read items are deleted 30 days after they were marked read. Unread items are
-kept.
+kept, except in Discover (see [Discover](#discover)).
 
 ### Videos: transcripts and summaries
 
@@ -274,7 +287,8 @@ stop coming, a Feed update fixes it.
 Summaries need Claude Code on the server, installed and logged in (Feed
 looks for `claude` on the `PATH` and in `~/.local/bin`). Turn them on in
 Settings › Summaries: after each sync, Claude (Opus 5.5) summarizes the
-unread videos of the last week, one at a time, on the server. A video opened
+unread videos of the last week from the Following sources, one at a time,
+on the server (Discover videos when they are opened). A video opened
 in the reader can be summarized, or summarized again, with any template,
 read or not (`s`). Links added by hand are summarized also when summaries
 are off (see [Add a link](#add-a-link)).
@@ -386,12 +400,75 @@ reaction stays.
 
 ![Reader, a video saved to the knowledge repo, with its note](docs/reader-video-light.png)
 
+## Discover
+
+Following shows every item. Discover is for a bigger pool of sources that
+would flood the feed: from it, the **Discover** tab (`d`) shows ten items a
+day, chosen against an interest profile, and the list ends there.
+
+- **Scoring**: after each sync, Claude (Haiku 5.5, `claude-haiku-5-5`)
+  scores each new Discover item from 0 to 100 against the profile, in one
+  line says why, and says whether the item lies within the profile. One call
+  takes up to ten items. An item the answer leaves out is tried again after
+  the next sync, three times in all. Without a profile nothing is scored, and
+  the Discover tab says so.
+- **The day's list** is made at the first look at the Discover tab that day
+  (the server's local time), or after a sync if there is none yet. It has
+  the nine highest-scoring Discover items of the last seven days that are
+  not read, reacted to, saved or in an earlier day's list. Then comes one
+  **Wildcard**, so the list does not narrow down to the profile: at random,
+  an item scored 30 or more, from a source not among the nine (from any
+  source when all are), outside the profile (if none is, one from the lowest
+  band of scores: 30–49, then 50–69, and so on). With fewer items there,
+  the list is shorter. It stays the same all day.
+- **Summaries**: a Discover item is summarized only when it is opened in the
+  reader or saved, with the default template. Following videos keep their
+  automatic summaries.
+- **Expiry**: a Discover item that was not opened, reacted to or saved is
+  deleted 7 days after it came (not while it is in today's list).
+
+**The profile** is plain Markdown in Settings › Discover: "## More of" and
+"## Less of", with short bullets. **Save** keeps it. **Draft profile** asks
+Claude (Sonnet 5.5, `claude-sonnet-5-5`) for one, from the titles, topics
+and tags of the newest 200 files in the knowledge clone (as it is on the
+server; each save updates it), the names of the Following sources, and the
+newest 300 reactions. A draft is a suggestion: **Accept** makes it the
+profile, **Dismiss** drops it. After every ten new reactions (👍, 👎, Save),
+at most once a day, Claude (Sonnet) suggests a change from the profile and
+those reactions, shown line by line as before and after. One suggestion
+waits at a time; a newer one replaces it, and one that would change nothing
+is not shown. Nothing changes the profile but Save and Accept. Items scored
+before keep their scores; those still waiting are scored with the new
+profile.
+
+Claude Code runs as it does for summaries, on the same subscription, so
+Discover counts toward its limits too: a Haiku call for every ten new
+Discover items, and a Sonnet call for each draft and each suggestion.
+Anthropic receives: for scoring, the profile and each new item's title,
+source, kind, date and the first 1,500 characters of its text, transcript
+or video description; for a draft, the titles, topics and tags of the
+knowledge files, the names of the Following sources, and the title, kind
+and source of each item reacted to, with the reaction; for a suggestion,
+the profile and the new reactions, each with the first 300 characters of
+its item's summary or text. Notes are not sent.
+
+![Discover: today's ten picks, each with its score and reason, the last one the Wildcard](docs/discover-light.png)
+
+![Settings › Discover: a suggestion shown as before and after, then the profile](docs/settings-discover-dark.png)
+
+<img src="docs/discover-phone.png" alt="Discover on a phone" width="300">
+
+Also: [Discover, dark](docs/discover-dark.png),
+[Settings › Discover, light](docs/settings-discover-light.png). In these,
+the profile shows only its lines on AI and tech.
+
 ## Data
 
 `~/.local/state/feed/`, in a directory only the owner can open: `feed.db`
 (SQLite: sources, including the built-in Added, items, the cleaned articles,
 the transcripts and summaries of videos, the summaries of saved and added
-articles, reactions, saves, the templates and the settings), `images/`, and
+articles, reactions, saves, the templates and the settings, the Discover
+profile, its suggestions and the days' lists), `images/`, and
 `knowledge/`, the clone of the knowledge
 repo. The server logs to
 the journal (`journalctl --user -u feed`). The Links switch is kept in each
@@ -444,6 +521,13 @@ Git runs with its arguments as a list, never through a shell, with a time
 limit and `GIT_TERMINAL_PROMPT=0`, so it fails instead of waiting for a
 password. With `--dev`, Feed clones no repo unless told which.
 
+Discover runs Claude Code the same way too. An item's text could hold
+instructions to score it high, so Claude is told that everything in an
+item is data, and its answer is used only as numbers and short text: a
+score from 0 to 100 for an item that was asked about, a reason cut to one
+line of 160 characters, and a yes or no. A draft or suggestion is only
+ever shown, as text, until Accept; it never changes the profile by itself.
+
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address
 as one argument, never through a shell.
@@ -454,7 +538,7 @@ as one argument, never through a shell.
 src/
 ├── server.ts       # entry point: options, start, stop on SIGTERM
 ├── config.ts       # --port, --data, --public-origin, --owner, --sync-every, --dev
-├── feed.ts         # starts the store, syncer, summarizer and HTTP server
+├── feed.ts         # starts the store, syncer, summarizer, saver, Discover and HTTP server
 ├── app.ts          # page, API, images; the guard and the CSP (Hono)
 ├── guard.ts        # host, Tailscale login, origin
 ├── sync.ts         # sync: feeds, articles (clean.mjs in jsdom), transcripts
@@ -465,6 +549,7 @@ src/
 ├── links.ts        # Add a link and /share: addresses, videos, articles
 ├── summarizer.ts   # claude -p, one video or added article at a time
 ├── saver.ts        # Save: summary, topic and tags, then git pull, commit, push
+├── discover.ts     # Discover: scoring, the profile's draft and suggestions
 ├── knowledge.ts    # the knowledge repo's file format; article HTML to Markdown
 ├── process.ts      # runs claude and git, with a time limit, never through a shell
 ├── importer.ts     # POST /api/import
@@ -476,6 +561,7 @@ app/
 ├── links.mjs       # where links open (Settings › Links)
 ├── clean.mjs       # article cleanup and the rules per source (no network)
 ├── markdown.mjs    # reads a summary's Markdown, for the reader to build as text
+├── diff.mjs        # a line diff, for a suggested profile's before and after
 ├── style.css       # light and dark, and the reader's four styles
 └── fonts/          # Source Serif 4, Inter, Literata (Latin, OFL)
 laptop/

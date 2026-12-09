@@ -1224,7 +1224,7 @@ function renderSettings() {
       h('span', {}, 'Open videos and X links in Omarchy apps on this device')),
     h('p', { class: 'muted small' }, 'On an Omarchy laptop set up with laptop/install, videos then play in the YouTube app and links to X open in the X app, in place of what the app showed. Other links, and all links with this off, open in a new browser tab. This is kept in this browser only.'),
     h('h2', {}, 'Data'),
-    h('p', {}, 'Saved on the server in ', h('code', {}, state.dataDir), `. Read items are deleted ${state.keepReadDays} days after they were marked read; Discover items not opened, liked or saved, ${state.discover.keepDays} days after they came.`),
+    h('p', {}, 'Saved on the server in ', h('code', {}, state.dataDir), `. Read items are deleted ${state.keepReadDays} days after they were marked read; Discover items not opened, reacted to or saved, ${state.discover.keepDays} days after they came.`),
     h('h2', {}, 'Keys'),
     h('table', { class: 'keys' }, KEYS.map(([key, what]) => h('tr', {}, h('td', {}, h('kbd', {}, key)), h('td', {}, what)))),
   ));
@@ -1273,7 +1273,7 @@ function discoverSettings() {
       h('button', { type: 'button', onclick: draftProfile, disabled: drafting || !claude, title: `Claude (${profileModel}) drafts a profile; it comes back here to accept` }, drafting ? 'Drafting…' : 'Draft profile'),
       h('span', { class: 'muted small' }, profile ? `Saved ${when(profile.updated_at, true)}` : 'No profile yet: Discover scores nothing')));
   return h('div', {},
-    h('p', { class: 'muted small' }, `Discover shows the ten best items a day from the Discover sources: the nine Claude (${scoreModel}) scores highest against this profile, each with its reason, and a wildcard from outside the profile, so the list does not narrow down. Items not opened, liked or saved are deleted ${keepDays} days after they came. Discover items are summarized only when opened or saved.`),
+    h('p', { class: 'muted small' }, `Discover shows the ten best items a day from the Discover sources: the nine Claude (${scoreModel}) scores highest against this profile, each with its reason, and a wildcard from outside the profile, so the list does not narrow down. Items not opened, reacted to or saved are deleted ${keepDays} days after they came. Discover items are summarized only when opened or saved.`),
     suggestion ? suggestionBox(suggestion, profile) : null,
     drafting ? h('p', { class: 'small notice' }, `Claude (${profileModel}) drafts a profile from the knowledge repo, the names of the Following sources and the reactions. It comes back here as a suggestion, in a minute or two.`) : null,
     !claude ? h('p', { class: 'small bad' }, NO_CLAUDE_DISCOVER) : null,
