@@ -209,6 +209,52 @@ describe('the day’s list and expiry', () => {
       [untouched, unscored, read, pickedBefore], 'a marker stays, so the entry is not added again',
     );
   });
+
+  test('a Discover item opened without a summary gets one asked for, also one opened before in Following; never twice while it waits', () => {
+    const asks = () => store.query<{ item_id: number; asked_at: number }>('SELECT item_id, asked_at FROM article_asks ORDER BY item_id');
+    const openedAt = (id: number) => store.query<{ opened_at: number }>('SELECT opened_at FROM items WHERE id = ?', [id])[0].opened_at;
+    // Opened while its source was in Following, then the source moved to Discover.
+    const f = source('f', 'following');
+    const first = item(f, null);
+    assert.deepEqual(store.opened(first), { asked: false }, 'Following asks for nothing');
+    const firstOpen = openedAt(first);
+    store.setTier(f, 'discover');
+    assert.deepEqual(store.opened(first), { asked: true }, 'its first open in Discover');
+    const waiting = asks();
+    assert.deepEqual(waiting.map((a) => a.item_id), [first]);
+    assert.deepEqual(store.opened(first), { asked: false }, 'the ask waits: not again');
+    assert.deepEqual(asks(), waiting);
+    assert.equal(openedAt(first), firstOpen, 'the first open is kept (retention goes by it)');
+
+    // The other order: opened in Discover, moved to Following and back.
+    const d = source('d');
+    const second = item(d, 60);
+    assert.deepEqual(store.opened(second), { asked: true });
+    store.setTier(d, 'following');
+    assert.deepEqual(store.opened(second), { asked: false });
+    store.setTier(d, 'discover');
+    assert.deepEqual(store.opened(second), { asked: false }, 'its ask still waits');
+    assert.deepEqual(asks().map((a) => a.item_id), [first, second]);
+
+    // Its tries used up: opened again, it is asked for again.
+    store.run('UPDATE article_asks SET tries = ? WHERE item_id = ?', [MAX_ATTEMPTS, second]);
+    assert.deepEqual(store.opened(second), { asked: true });
+    store.articleSummaryMade(second, 'A summary.', 'Briefing');
+    assert.deepEqual(store.opened(second), { asked: false }, 'it has one');
+  });
+
+  test('the profile’s revision moves only when its text changes', () => {
+    assert.equal(store.profileRevision(), 0);
+    assert.equal(store.setProfile('- AI'), true);
+    const saved = store.profile()!;
+    assert.equal(saved.revision, 1);
+    assert.equal(store.setProfile('- AI'), false, 'saved unchanged');
+    assert.deepEqual(store.profile(), saved);
+    assert.equal(store.setProfile('- AI\n- Evals'), true);
+    assert.equal(store.setProfile(''), true, 'removed');
+    assert.equal(store.setProfile('  '), false, 'removed again: nothing to remove');
+    assert.deepEqual([store.profile(), store.profileRevision()], [null, 3]);
+  });
 });
 
 // --- Claude's answers ------------------------------------------------------------
@@ -240,10 +286,20 @@ describe('reading Claude’s answers', () => {
     assert.equal(MAX_REASON, 120);
   });
 
-  test('scores: the answer is the JSON array alone, in one code fence at most', () => {
+  test('scores: the length of a reason counts as Claude gave it, before its spaces are tidied', () => {
+    const spaced = `${'x'.repeat(59)}    ${'y'.repeat(60)}`; // 123 characters; 120 with one space
+    assert.equal(oneLine(spaced).length, 120);
+    const tidy = `  ${'x'.repeat(57)}   ${'y'.repeat(58)}`; // 120 characters as given
+    const scores = parseScores(JSON.stringify([entry(1, { reason: spaced }), entry(2, { reason: tidy })]), 2);
+    assert.deepEqual([...scores.keys()], [2]);
+    assert.equal(scores.get(2)!.reason, `${'x'.repeat(57)} ${'y'.repeat(58)}`);
+  });
+
+  test('scores: the answer is the JSON array alone, in one ```json code fence at most', () => {
     const one = JSON.stringify([entry(1), entry(2)]);
-    for (const good of [one, ` \n${one}\n`, `\`\`\`json\n${one}\n\`\`\``, `\`\`\`\n${one}\n\`\`\``]) assert.equal(parseScores(good, 3).size, 2, good);
+    for (const good of [one, ` \n${one}\n`, `\`\`\`json\n${one}\n\`\`\``]) assert.equal(parseScores(good, 3).size, 2, good);
     for (const bad of [
+      `\`\`\`\n${one}\n\`\`\``, `\`\`\`js\n${one}\n\`\`\``,
       `Here you go:\n${one}`, `${one}\nHope this helps.`, `\`\`\`json\n${one}\n\`\`\`\nDone.`, `\`\`\`json\n${one}\n\`\`\`\n\`\`\`json\n${one}\n\`\`\``,
       `[${one.slice(1, -1)}] [${one.slice(1, -1)}]`, JSON.stringify({ scores: [entry(1)] }), 'No JSON here', '',
     ]) assert.equal(parseScores(bad, 3).size, 0, bad);
@@ -304,6 +360,14 @@ describe('reading Claude’s answers', () => {
   test('a line diff of the profile', () => {
     assert.deepEqual(lineDiff('a\nb\nc', 'a\nB\nc\nd'), [[' ', 'a'], ['+', 'B'], ['-', 'b'], [' ', 'c'], ['+', 'd']]);
     assert.deepEqual(lineDiff('', 'new'), [['+', 'new']]);
+  });
+
+  test('a line diff compares 250,000 pairs of lines at most; longer profiles get none', () => {
+    const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i}`).join('\n');
+    assert.equal(lineDiff(lines(500), lines(500))!.length, 500, '500 × 500 lines');
+    assert.equal(lineDiff(lines(501), lines(500)), null, '501 × 500 lines');
+    assert.equal(lineDiff('x\n'.repeat(3000), 'y\n'.repeat(3000)), null, 'two profiles of 6,000 characters in lines of one');
+    assert.equal(lineDiff('', lines(10_000))!.length, 10_000, 'nothing to compare against');
   });
 });
 
@@ -384,6 +448,25 @@ describe('tiers', () => {
     const { error } = await feed.api('POST', `/api/sources/${added.id}/tier`, { tier: 'discover' }, 400);
     assert.match(error, /stays in Following/);
     await feed.api('POST', '/api/sources', { url: letter('other'), tier: 'elsewhere' }, 400);
+  });
+
+  test('moving a source to Discover has its items scored, and does nothing else: no list for the day, no tries again', async () => {
+    const store = feed.feed.store;
+    store.setProfile('## More of\n- AI agents');
+    // An item of the pool an answer left out once: it waits for the next sync.
+    const pool = store.addSource({ kind: 'feed', platform: null, site: 'pool.example', title: 'Pool', url: 'https://pool.example/', fetch_url: 'https://pool.example/feed' }, 'discover');
+    const left = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content, score_tries) VALUES (?, 'left', 'article', 'ready', 'Left out', 'https://pool.example/left', ?, '<p>x</p>', 1)",
+      [pool, clock.now()]).lastInsertRowid;
+    const plain = await feed.api('POST', '/api/sources', { url: letter('plain') });
+    await settled();
+    assert.deepEqual(roles(), []);
+    await feed.api('POST', `/api/sources/${plain.source.id}/tier`, { tier: 'discover' });
+    await settled();
+    assert.deepEqual(roles(), ['score']);
+    assert.deepEqual(sent('score-prompt').items.map((i: any) => i.title), ['Fifth', 'Fourth', 'Third'], 'its items, not the one left out');
+    assert.deepEqual(store.query('SELECT score, score_tries FROM items WHERE id = ?', [left]), [{ score: null, score_tries: 1 }]);
+    assert.equal(store.dayMade(localDate(clock.now())), false, 'the list is made after a sync, or when the Discover tab shows');
+    assert.deepEqual(store.picks(localDate(clock.now())), []);
   });
 });
 
@@ -489,6 +572,38 @@ describe('scoring and the day’s list', () => {
     assert.equal(state.discover.error, '');
   });
 
+  test('a call that fails while the profile changes counts as no try either: the items are scored again with the new one', async () => {
+    await feed.api('POST', '/api/profile', { text: '- More on AI agents' });
+    fs.writeFileSync(path.join(bin, 'score-fail-once'), '');
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    await feed.api('POST', '/api/sources', { url: letter('pool'), tier: 'discover' });
+    await until(() => fs.existsSync(path.join(bin, 'score-prompt')));
+    await feed.api('POST', '/api/profile', { text: '- More on evals' }); // while Claude scores, and then fails
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    const state = await settled();
+    assert.equal(fs.existsSync(path.join(bin, 'score-fail-once')), false, 'the first call failed');
+    assert.deepEqual(roles(), ['score', 'score']);
+    assert.equal(sent('score-prompt').profile, '- More on evals');
+    assert.deepEqual(feed.feed.store.query('SELECT title, score, score_tries FROM items WHERE score IS NOT NULL OR score_tries > 0 ORDER BY id'),
+      [{ title: 'Fifth', score: 90, score_tries: 0 }, { title: 'Fourth', score: 85, score_tries: 0 }, { title: 'Third', score: 80, score_tries: 0 }]);
+    assert.equal(state.discover.error, '');
+  });
+
+  test('the profile saved unchanged while Claude scores: the scores are kept, with no second call', async () => {
+    await feed.api('POST', '/api/profile', { text: PROFILE });
+    const revision = feed.feed.store.profileRevision();
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    await feed.api('POST', '/api/sources', { url: letter('pool'), tier: 'discover' });
+    await until(() => fs.existsSync(path.join(bin, 'score-prompt')));
+    const { profile } = await feed.api('POST', '/api/profile', { text: `${PROFILE}\n` }); // Save pressed again
+    assert.deepEqual([profile.text, profile.revision], [PROFILE, revision]);
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    const state = await settled();
+    assert.deepEqual(roles(), ['score']);
+    assert.equal(state.discover.waiting, 0);
+    assert.equal(state.discover.profileRevision, revision);
+  });
+
   test('the list is made at the first view of a day (a POST), and not again; a GET or HEAD changes nothing', async () => {
     await feed.api('POST', '/api/profile', { text: PROFILE });
     fs.writeFileSync(path.join(bin, 'score'), JSON.stringify([1, 2, 3].map((id) => ({ id, score: 95 - 5 * id, reason: `Reason ${id}`, fits_profile: true }))));
@@ -565,7 +680,10 @@ describe('the interest profile', () => {
       reactions: [{ reaction: 'disliked', title: 'Fifth', kind: 'article', source: 'plain' }],
     });
     const { suggestion } = state.discover;
-    assert.deepEqual([suggestion.kind, suggestion.text, suggestion.base, suggestion.base_revision], ['draft', '## More of\n- AI agents\n\n## Less of\n- Crypto', null, null]);
+    // Made with no profile, which has the revision 0 until there is one: the
+    // page compares revisions to say a suggestion is from an older profile.
+    assert.deepEqual([suggestion.kind, suggestion.text, suggestion.base, suggestion.base_revision], ['draft', '## More of\n- AI agents\n\n## Less of\n- Crypto', null, 0]);
+    assert.equal(state.discover.profileRevision, 0);
     assert.equal(suggestion.reason, 'Drafted from 2 saved items, 1 Following source and 1 reaction');
     assert.deepEqual([state.discover.profile, state.discover.drafting], [null, false], 'nothing changes until it is accepted');
 
@@ -602,6 +720,56 @@ describe('the interest profile', () => {
     feed = await new TestFeed(dir).start({ claude: null });
     const { error } = await feed.api('POST', '/api/profile/draft', undefined, 409);
     assert.match(error, /Claude Code/);
+  });
+
+  test('Draft pressed while a draft is asked for or made: that one, not a second call', async () => {
+    fs.writeFileSync(path.join(bin, 'draft-hold'), '');
+    assert.deepEqual(await feed.api('POST', '/api/profile/draft'), { ok: true, already: false });
+    await until(() => fs.existsSync(path.join(bin, 'draft-prompt')));
+    assert.deepEqual(await feed.api('POST', '/api/profile/draft'), { ok: true, already: true }, 'while Claude drafts');
+    fs.unlinkSync(path.join(bin, 'draft-hold'));
+    let state = await settled();
+    assert.deepEqual(roles(), ['draft']);
+    assert.deepEqual(feed.feed.store.query('SELECT state FROM profile_suggestions').map((r) => r.state), ['pending']);
+    assert.equal(state.discover.drafting, false);
+
+    // Asked for while Claude scores: it waits, and is the one.
+    await feed.api('POST', `/api/profile/suggestions/${state.discover.suggestion.id}/accept`);
+    await settled();
+    fs.writeFileSync(path.join(bin, 'score-hold'), '');
+    await feed.api('POST', '/api/sources', { url: letter('pool'), tier: 'discover' });
+    await until(() => fs.existsSync(path.join(bin, 'score-prompt')));
+    assert.deepEqual(await feed.api('POST', '/api/profile/draft'), { ok: true, already: false });
+    assert.deepEqual(await feed.api('POST', '/api/profile/draft'), { ok: true, already: true }, 'while it waits');
+    fs.unlinkSync(path.join(bin, 'score-hold'));
+    state = await settled();
+    assert.deepEqual(roles(), ['draft', 'score', 'draft']);
+  });
+
+  test('a suggestion is made from the oldest reactions not given yet, a hundred at most; the rest wait for the next one', async () => {
+    const store = feed.feed.store;
+    store.setProfile(OLD);
+    const source = store.addSource({ kind: 'feed', platform: null, site: 'a.example', title: 'A', url: 'https://a.example/', fetch_url: 'https://a.example/feed' });
+    for (let n = 1; n <= 110; n++) {
+      const id = store.run("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (?, ?, 'article', 'ready', ?, 'https://a.example/', ?, '<p>x</p>')",
+        [source, `r${n}`, `R${n}`, clock.now()]).lastInsertRowid;
+      assert.ok(store.setReaction(id, 'like'));
+    }
+    feed.feed.discover.wake();
+    await settled();
+    assert.deepEqual(roles(), ['suggest']);
+    let titles = sent('suggest-prompt').reactions.map((r: any) => r.title);
+    assert.equal(titles.length, 100);
+    assert.deepEqual([titles[0], titles.at(-1)], ['R100', 'R1'], 'the oldest hundred, the newest of them first');
+    assert.equal(store.setting('profile_reactions_through'), '100', 'given through the hundredth');
+    await later(1, async () => {
+      feed.feed.discover.wake();
+      await settled();
+    });
+    assert.deepEqual(roles(), ['suggest', 'suggest']);
+    titles = sent('suggest-prompt').reactions.map((r: any) => r.title);
+    assert.deepEqual(titles, Array.from({ length: 10 }, (_, i) => `R${110 - i}`), 'the ten left');
+    assert.equal(store.setting('profile_reactions_through'), '110');
   });
 
   test('the profile is written by hand; empty removes it; it has a limit', async () => {

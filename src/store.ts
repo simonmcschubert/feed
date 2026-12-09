@@ -167,7 +167,7 @@ CREATE TABLE profile_suggestions (
   text TEXT NOT NULL,          -- the whole profile suggested
   reason TEXT NOT NULL,        -- one line
   base TEXT,                   -- the profile Claude was given; NULL: none
-  base_revision INTEGER,       -- its revision
+  base_revision INTEGER NOT NULL,  -- profile_revision then, also with none (0 before any profile)
   created_at INTEGER NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending',  -- pending | accepted | dismissed | replaced (by a newer one)
   decided_at INTEGER
@@ -282,7 +282,7 @@ export interface Suggestion {
   text: string;
   reason: string;
   base: string | null;
-  base_revision: number | null;
+  base_revision: number; // the profile's revision when Claude was given it
   created_at: number;
 }
 
@@ -1154,11 +1154,13 @@ export class Store {
   // sources against the profile; each day gets a list of the best, made
   // once; opening a Discover item asks for its summary.
 
-  /** The reader opened an item: the first time is kept. A Discover item
-   * without a summary then gets one (it gets none by itself), as a link
-   * added again does (links.ts): a video's is asked for also before its
-   * transcript is there, and then kept whatever happens to its source; an
-   * ask waiting stays, and tries used up before start again. null for no
+  /** The reader opened an item: the first time is kept (opened_at, which
+   * keeps a Discover item from expiring). A Discover item without a summary
+   * then gets one (it gets none by itself), as a link added again does
+   * (links.ts): at each open while no ask waits, so also one opened before
+   * while its source was in Following. A video's is asked for also before
+   * its transcript is there, and then kept whatever happens to its source;
+   * an ask waiting stays, and tries used up before start again. null for no
    * such item; else whether a summary was asked for. */
   opened(id: number): { asked: boolean } | null {
     return this.transaction(() => {
@@ -1168,9 +1170,9 @@ export class Store {
         { ...this.waiting(), id },
       );
       if (!rows.length) return null;
-      const first = this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]).changes > 0;
+      this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]);
       const [item] = rows;
-      if (!first || item.tier !== 'discover' || item.summary) return { asked: false };
+      if (item.tier !== 'discover' || item.summary) return { asked: false };
       if (item.kind === 'video') return { asked: this.askSummaryUnlessAsked(id) };
       return { asked: item.summary_state !== 'waiting' && this.askArticleSummary(id, null) };
     });
@@ -1270,11 +1272,16 @@ export class Store {
     return Number(this.setting(PROFILE_REVISION) ?? 0);
   }
 
-  /** Keeps the profile; empty text removes it (Discover then scores nothing). */
-  setProfile(text: string): void {
+  /** Keeps the profile; empty text removes it (Discover then scores
+   * nothing). Only a change counts: the same text again moves no revision,
+   * so what Claude is scoring with it is kept. Returns whether it changed. */
+  setProfile(text: string): boolean {
+    const next = text.trim() ? text : null;
+    if (next === (this.profile()?.text ?? null)) return false;
     this.bump(PROFILE_REVISION);
-    if (!text.trim()) this.run('DELETE FROM profile');
-    else this.run('INSERT INTO profile (id, text, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at', [text, clock.now()]);
+    if (next === null) this.run('DELETE FROM profile');
+    else this.run('INSERT INTO profile (id, text, updated_at) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at', [next, clock.now()]);
+    return true;
   }
 
   pendingSuggestion(): Suggestion | null {
@@ -1283,13 +1290,15 @@ export class Store {
 
   /** Keeps a suggestion for the profile, pending until accepted or
    * dismissed; one pending before it is replaced. `base`: the profile
-   * Claude was given, which may have changed since. Returns its id. */
-  suggest(kind: Suggestion['kind'], text: string, reason: string, base: Profile | null): number {
+   * Claude was given (null: none), and `baseRevision` its revision then,
+   * also with none, so the page can tell when the profile changed since.
+   * Returns its id. */
+  suggest(kind: Suggestion['kind'], text: string, reason: string, base: string | null, baseRevision: number): number {
     return this.transaction(() => {
       this.run("UPDATE profile_suggestions SET state = 'replaced', decided_at = ? WHERE state = 'pending'", [clock.now()]);
       return this.run(
         'INSERT INTO profile_suggestions (kind, text, reason, base, base_revision, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [kind, text, reason, base?.text ?? null, base?.revision ?? null, clock.now()],
+        [kind, text, reason, base, baseRevision, clock.now()],
       ).lastInsertRowid;
     });
   }
@@ -1306,11 +1315,20 @@ export class Store {
     });
   }
 
-  /** Reactions (👍, 👎, saved) changed after the revision `since`, the
-   * newest first. */
+  /** The newest `limit` reactions (👍, 👎, saved) changed after the
+   * revision `since`, the newest first. */
   reactionsSince(since: number, limit: number): KeptReaction[] {
     return this.query<KeptReaction>(
       'SELECT title, source_title, kind, reaction, saved, snapshot, reacted_at, revision FROM reactions WHERE revision > ? ORDER BY revision DESC LIMIT ?',
+      [since, limit],
+    );
+  }
+
+  /** The first `limit` reactions changed after the revision `since`, the
+   * oldest first: the next ones to give Claude, none left out. */
+  firstReactionsSince(since: number, limit: number): KeptReaction[] {
+    return this.query<KeptReaction>(
+      'SELECT title, source_title, kind, reaction, saved, snapshot, reacted_at, revision FROM reactions WHERE revision > ? ORDER BY revision LIMIT ?',
       [since, limit],
     );
   }

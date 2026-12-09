@@ -21,7 +21,7 @@ export const MAX_REASON = 120; // characters of a reason, at most (Claude is ask
 export const SCORE_SECONDS = 180;
 export const PROFILE_SECONDS = 300;
 export const SUGGEST_AFTER = 10; // new reactions before Claude suggests a change, at most once a day
-export const SUGGEST_REACTIONS = 100; // the newest reactions a suggestion is made from
+export const SUGGEST_REACTIONS = 100; // reactions a suggestion is made from, at most: the oldest not given yet (the rest wait for the next)
 export const DRAFT_REACTIONS = 300; // the newest reactions a draft is made from
 export const KNOWLEDGE_ITEMS = 200; // the newest files of the knowledge repo a draft is made from
 export const MAX_PROFILE = 10_000; // characters
@@ -108,10 +108,11 @@ export function scorePrompt(profile: string, items: ScoreItem[]): string {
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Claude's answer as JSON: the whole answer, or the whole inside one code
- * fence (```json); undefined for anything else, as text around it. */
+ * fence marked json (```json); undefined for anything else, as text around
+ * it or a fence of another kind. */
 function jsonAnswer(answer: string): unknown {
   let text = answer.trim();
-  const fence = /^```(?:json)?[ \t]*\n([\s\S]*)\n[ \t]*```$/i.exec(text);
+  const fence = /^```json[ \t]*\n([\s\S]*)\n[ \t]*```$/i.exec(text);
   if (fence) text = fence[1];
   try {
     return JSON.parse(text);
@@ -129,7 +130,7 @@ const LINE_BREAK = /[\n\v\f\r\x85\p{Zl}\p{Zp}]/u;
  * entry not exactly as asked is left out (its item is tried again after
  * the next sync): the four fields and no other, a whole score from 0 to
  * 100, fits_profile true or false, and a reason of one line and at most
- * MAX_REASON characters, kept as it is. */
+ * MAX_REASON characters as Claude wrote it (kept with its spaces tidied). */
 export function parseScores(answer: string, count: number): Map<number, Score> {
   const found = new Map<number, Score>();
   const data = jsonAnswer(answer);
@@ -141,9 +142,9 @@ export function parseScores(answer: string, count: number): Map<number, Score> {
     const { id, score, reason, fits_profile: fits } = entry;
     if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > count) continue;
     if (typeof score !== 'number' || !Number.isInteger(score) || score < 0 || score > 100) continue;
-    if (typeof reason !== 'string' || LINE_BREAK.test(reason) || typeof fits !== 'boolean') continue;
+    if (typeof reason !== 'string' || LINE_BREAK.test(reason) || Array.from(reason).length > MAX_REASON || typeof fits !== 'boolean') continue;
     const line = oneLine(reason);
-    if (!line || Array.from(line).length > MAX_REASON) continue;
+    if (!line) continue;
     found.set(id, { score, reason: line, fits });
   }
   return found;
@@ -348,10 +349,14 @@ export class Discover {
     }
   }
 
-  /** Draft pressed: Claude writes a profile, kept as a suggestion. */
-  askDraft(): void {
+  /** Draft pressed: Claude writes a profile, kept as a suggestion. One at a
+   * time: while a draft is asked for or made, Draft is that one (a second
+   * call could replace its answer). False then. */
+  askDraft(): boolean {
+    if (this.drafting) return false;
     this.draftAsked = true;
     this.wake();
+    return true;
   }
 
   /** Today's list as it is; made false (and no picks) before it is made. */
@@ -415,28 +420,33 @@ export class Discover {
       if (!batch.length) return;
       for (const item of batch) tried.add(item.id);
       this.working = 'scoring';
-      let scores: Map<number, Score>;
+      let answer = '';
+      let failure: SummaryError | null = null;
       try {
-        scores = parseScores(await this.ask(claude, SCORE_MODEL, SCORE_SYSTEM, scorePrompt(profile.text, batch), SCORE_SECONDS), batch.length);
+        answer = await this.ask(claude, SCORE_MODEL, SCORE_SYSTEM, scorePrompt(profile.text, batch), SCORE_SECONDS);
       } catch (error) {
         if (!(error instanceof SummaryError)) throw error;
-        if (this.closed) return; // stopped with the server; scored next time
-        this.store.notScored(batch.map((item) => item.id));
-        this.error = `Scoring failed: ${error.message}`;
-        this.log(`discover: scoring ${batch.length} items failed: ${error.message}`);
-        return;
+        failure = error;
       } finally {
         this.working = null;
       }
-      if (this.closed) return;
-      // The profile changed while Claude scored (Save, Accept): these scores
-      // are not by it. The items are scored again, with the profile as it is
-      // now; that is no failed try.
+      if (this.closed) return; // stopped with the server; scored next time
+      // The profile changed while Claude scored (Save, Accept): the call was
+      // about another profile, so it counts neither way, whether it worked or
+      // failed. The items are scored again, with the profile as it is now;
+      // that is no failed try.
       if (this.store.profileRevision() !== profile.revision) {
         for (const item of batch) tried.delete(item.id);
         this.log(`discover: the profile changed while ${batch.length} items were scored; they are scored again`);
         continue;
       }
+      if (failure) {
+        this.store.notScored(batch.map((item) => item.id));
+        this.error = `Scoring failed: ${failure.message}`;
+        this.log(`discover: scoring ${batch.length} items failed: ${failure.message}`);
+        return;
+      }
+      const scores = parseScores(answer, batch.length);
       const missing: number[] = [];
       batch.forEach((item, index) => {
         const found = scores.get(index + 1);
@@ -458,7 +468,8 @@ export class Discover {
   private async draft(claude: string): Promise<void> {
     this.draftAsked = false;
     this.working = 'drafting';
-    const base = this.store.profile(); // as it is when Claude starts
+    const base = this.store.profile()?.text ?? null; // as it is when Claude starts
+    const baseRevision = this.store.profileRevision();
     const knowledge = readKnowledge(this.knowledgeDir);
     const following = this.store.sources().filter((s) => s.tier === 'following' && s.kind !== 'added').map((s) => s.title);
     const reactions = this.store.reactionsSince(0, DRAFT_REACTIONS);
@@ -479,7 +490,7 @@ export class Discover {
     if (this.closed) return;
     const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
     const reason = `Drafted from ${count(knowledge.length, 'saved item', 'saved items')}, ${count(following.length, 'Following source', 'Following sources')} and ${count(reactions.length, 'reaction', 'reactions')}`;
-    this.store.suggest('draft', text, reason, base);
+    this.store.suggest('draft', text, reason, base, baseRevision);
     this.store.setSetting(THROUGH, String(through));
     this.error = '';
     this.log(`discover: drafted a profile (${reason.toLowerCase()})`);
@@ -495,13 +506,15 @@ export class Discover {
   }
 
   /** Claude (Sonnet) suggests a change to the profile from the reactions
-   * since the last suggestion; kept as a suggestion unless it changes
+   * since the last suggestion: the oldest SUGGEST_REACTIONS of them, the
+   * rest wait for the next one. Kept as a suggestion unless it changes
    * nothing. Once a day at most, also when it fails. The reactions that
    * change while Claude works are new to the next one, as their revisions
    * come after the last one given. */
   private async suggest(claude: string): Promise<void> {
     const profile = this.store.profile()!;
-    const reactions = this.store.reactionsSince(Number(this.store.setting(THROUGH) ?? 0), SUGGEST_REACTIONS);
+    // Given to Claude the newest first, as the prompt says.
+    const reactions = this.store.firstReactionsSince(Number(this.store.setting(THROUGH) ?? 0), SUGGEST_REACTIONS).reverse();
     this.store.setSetting(SUGGESTED_ON, localDate(clock.now()));
     this.working = 'suggesting';
     let answer: { profile: string; reason: string };
@@ -518,7 +531,7 @@ export class Discover {
       this.working = null;
     }
     if (this.closed) return;
-    this.store.setSetting(THROUGH, String(reactions[0].revision));
+    this.store.setSetting(THROUGH, String(reactions[0].revision)); // the newest given
     this.error = '';
     if (answer.profile.trim() === profile.text.trim()) {
       this.log(`discover: no change to the profile from ${reactions.length} reactions`);
@@ -526,7 +539,7 @@ export class Discover {
     }
     // Made from the profile Claude was given: when it changed since, the
     // suggestion shows it is stale (Settings › Discover).
-    this.store.suggest('update', answer.profile, answer.reason, profile);
+    this.store.suggest('update', answer.profile, answer.reason, profile.text, profile.revision);
     this.log(`discover: suggested a change to the profile from ${reactions.length} reactions`);
   }
 }

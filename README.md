@@ -410,12 +410,16 @@ day, chosen against an interest profile, and the list ends there.
   scores each new Discover item from 0 to 100 against the profile, in one
   line of at most 120 characters says why, and says whether the item lies
   within the profile. One call takes up to ten items. Its answer counts only
-  when it is the JSON asked for and nothing else, naming no item twice; an
-  item it leaves out, or answers for in any other form, is tried again after
-  the next sync, three times in all. Without a profile nothing is scored,
-  and the Discover tab says so.
+  when it is the JSON asked for and nothing else (in a `json` code fence at
+  most), naming no item twice; an item it leaves out, or answers for in any
+  other form (a reason longer than 120 characters as written, say), is tried
+  again after the next sync, three times in all. A call made while the
+  profile changed counts neither way: its items are scored again with the
+  new profile. A source moved to Discover has its items scored at once.
+  Without a profile nothing is scored, and the Discover tab says so.
 - **The day's list** is made at the first look at the Discover tab that day
-  (the server's local time), or after a sync if there is none yet. It has
+  (the server's local time), or after a sync if there is none yet; not by
+  moving a source, nor by a shared item or link, which shows first. It has
   the nine highest-scoring Discover items of the last seven days that are
   not read, reacted to, saved or in an earlier day's list. Then comes one
   **Wildcard**, so the list does not narrow down to the profile: at random,
@@ -423,28 +427,34 @@ day, chosen against an interest profile, and the list ends there.
   profile (if none is, one from the lowest band of scores: 30–49, then
   50–69, and so on). When no other source has one, there is no wildcard
   that day. With fewer items there, the list is shorter. It stays the same
-  all day, also when its items are gone (their source removed).
+  all day, also when its items are gone (their source removed), and it
+  still shows when the profile is removed.
 - **Summaries**: a Discover item is summarized only when it is opened in the
-  reader (the first time; a click, `Enter` or `o`) or saved, with the
-  default template. A video opened before its transcript is there gets its
-  summary when the transcript comes, also when its source is in Following by
-  then. An item shown from a shared link is not opened. Following videos
-  keep their automatic summaries.
+  reader (a click, `Enter` or `o`) or saved, with the default template:
+  opened without a summary and with none asked for, also when it was opened
+  before while its source was in Following. A video opened before its
+  transcript is there gets its summary when the transcript comes, also when
+  its source is in Following by then. An item shown from a shared link is
+  not opened. Following videos keep their automatic summaries.
 - **Expiry**: a Discover item that was not opened, reacted to or saved is
   deleted 7 days after it came (not while it is in today's list).
 
 **The profile** is plain Markdown in Settings › Discover: "## More of" and
-"## Less of", with short bullets. **Save** keeps it. **Draft profile** asks
-Claude (Sonnet 5.5, `claude-sonnet-5-5`) for one, from the titles, topics
-and tags of the newest 200 files in the knowledge clone (as it is on the
-server; each save updates it), the names of the Following sources, and the
-newest 300 reactions. A draft is a suggestion: **Accept** makes it the
-profile, **Dismiss** drops it. After every ten new reactions (👍, 👎, Save),
-at most once a day, Claude (Sonnet) suggests a change from the profile and
-those reactions, shown line by line as before and after. One suggestion
-waits at a time; a newer one replaces it, and one that would change nothing
-is not shown. A suggestion made from a profile that changed since says so.
-Nothing changes the profile but Save and Accept. Items scored before keep
+"## Less of", with short bullets. **Save** keeps it (saved unchanged, it
+changes nothing). **Draft profile** asks Claude (Sonnet 5.5,
+`claude-sonnet-5-5`) for one, from the titles, topics and tags of the newest
+200 files in the knowledge clone (as it is on the server; each save updates
+it), the names of the Following sources, and the newest 300 reactions. One
+draft at a time: pressed while one is made, Draft is that one. A draft is a
+suggestion: **Accept** makes it the profile, **Dismiss** drops it. After
+every ten new reactions (👍, 👎, Save), at most once a day, Claude (Sonnet)
+suggests a change from the profile and those reactions (a hundred at most,
+the oldest first; the rest go to the next suggestion), shown line by line
+as before and after (two very long profiles: the new one whole). One
+suggestion waits at a time; a newer one replaces it, and one that would
+change nothing is not shown. A suggestion made from a profile that changed
+since, or was removed, says so. Nothing changes the profile but Save and
+Accept. Items scored before keep
 their scores; those still waiting are scored with the new profile, also
 those Claude was scoring when it changed.
 
@@ -544,7 +554,8 @@ Looking changes nothing in Discover: `GET /api/discover` only shows today's
 list (the page makes it with a `POST`, so a prefetch cannot fix it), and an
 item named in the page's address (as `/share` sends it, and as another
 website could) is shown without counting as opened, so it asks Claude for
-no summary.
+no summary, and it makes no day's list: that waits until the Discover tab
+itself shows.
 
 `feed-open` on the laptop opens only `feed-open:` links that hold an `http`
 or `https` address, and starts the web app or the browser with the address

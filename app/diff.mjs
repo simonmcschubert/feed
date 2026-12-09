@@ -1,12 +1,19 @@
 // A line diff, for Settings › Discover to show what a suggestion changes in
 // the profile. No DOM: the tests run it in Node.
 
+// Pairs of lines compared, at most: the work and the memory (a number for
+// each pair) grow with both profiles' lines. A profile is short; two long
+// ones (6,000 characters each, in short lines) would take some 70 MB.
+export const MAX_DIFF = 250_000;
+
 /** The lines of `after` against `before`: [' ', line] kept, ['-', line]
  * removed and ['+', line] added, in order, keeping the most lines (a
- * longest common subsequence; profiles are short). */
+ * longest common subsequence). null when that is more than MAX_DIFF pairs
+ * of lines to compare: the page then shows the new text whole. */
 export function lineDiff(before, after) {
   const a = before ? before.split('\n') : [];
   const b = after ? after.split('\n') : [];
+  if (a.length * b.length > MAX_DIFF) return null;
   const common = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
   for (let i = a.length - 1; i >= 0; i--) {
     for (let j = b.length - 1; j >= 0; j--) {

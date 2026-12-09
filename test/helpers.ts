@@ -138,8 +138,9 @@ export const gzip = (text: string | Buffer) => zlib.gzipSync(text);
 // draft and suggest (the profile). Each writes <role>-args and
 // <role>-prompt, answers what the file <role> says, else a default (score:
 // every item in the prompt's JSON, 95 - 5 × its number, outside the profile
-// when its number is a multiple of 5), fails with <role>-fail, and while
-// <role>-hold is there, waits (after writing its prompt) to answer.
+// when its number is a multiple of 5), fails with <role>-fail (once with
+// <role>-fail-once, which it then removes), and while <role>-hold is there,
+// waits (after writing its prompt) to answer or fail.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -161,10 +162,14 @@ process.stdin.on('end', () => {
   fs.writeFileSync(file(named('prompt')), prompt);
   fs.appendFileSync(file('calls'), model + '\\n');
   fs.appendFileSync(file('roles'), role + '\\n');
-  if (fs.existsSync(file('fail')) || fs.existsSync(file(role + '-fail'))) {
-    console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' }));
-    process.exit(1);
-  }
+  const once = file(role + '-fail-once');
+  const failed = () => {
+    if (fs.existsSync(once)) {
+      fs.unlinkSync(once);
+      return true;
+    }
+    return fs.existsSync(file('fail')) || fs.existsSync(file(role + '-fail'));
+  };
   const given = (name, otherwise) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8') : otherwise());
   const text = role === 'summary' ? fs.readFileSync(file('answer'), 'utf8')
     : role === 'topic' ? given('topic', () => '{"topic": "AI", "tags": ["agents"]}')
@@ -172,7 +177,13 @@ process.stdin.on('end', () => {
       ({ id: n, score: 95 - 5 * n, reason: 'Reason ' + n, fits_profile: n % 5 !== 0 }))))
     : role === 'draft' ? given('draft', () => '## More of\\n- AI agents\\n\\n## Less of\\n- Crypto')
     : given('suggest', () => JSON.stringify({ profile: '## More of\\n- AI agents\\n- Evals\\n\\n## Less of\\n- Crypto', reason: 'Liked two posts on evals' }));
-  const answer = () => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }));
+  const answer = () => {
+    if (failed()) {
+      console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' }));
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }));
+  };
   const hold = file(role + '-hold');
   const held = () => (fs.existsSync(hold) ? setTimeout(held, 20) : answer());
   if (fs.existsSync(file('slow'))) {

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { JSDOM } from 'jsdom';
+import { JSDOM, type DOMWindow } from 'jsdom';
 import { APP_DIR } from '../src/app.ts';
 import { localDate } from '../src/knowledge.ts';
 import { clock } from '../src/store.ts';
@@ -44,6 +44,7 @@ interface Page {
   main: HTMLElement;
   requests: string[]; // "POST /api/items/1/open"
   storage: Storage;
+  window: DOMWindow;
 }
 
 /** Loads the page at `/${hash}`, with `tab` as the tab kept in the browser,
@@ -79,7 +80,18 @@ async function openPage(hash: string, tab = 'following'): Promise<Page> {
   }
   const main = window.document.getElementById('main')!;
   await until(() => !main.textContent!.includes('Loading…'));
-  return { main, requests, storage: window.localStorage };
+  return { main, requests, storage: window.localStorage, window };
+}
+
+/** The page loads what is new, as when its window is shown again. */
+function refresh(page: Page): void {
+  Object.defineProperty(page.window.document, 'hidden', { configurable: true, get: () => false });
+  page.window.document.dispatchEvent(new page.window.Event('visibilitychange'));
+}
+
+/** Settings, as Ctrl+2 opens it. */
+function settings(page: Page): void {
+  page.window.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: '2', ctrlKey: true }));
 }
 
 /** A Discover article, saved here and scored; in today's list with `pick`. */
@@ -149,4 +161,98 @@ test('the Discover tab makes today’s list with a POST; the state alone does no
   assert.ok(page.requests.includes('POST /api/discover'), page.requests.join('\n'));
   assert.ok(!page.requests.includes('GET /api/discover'));
   assert.deepEqual(feed.feed.store.picks(localDate(clock.now())).map((p) => p.id), [id]);
+});
+
+test('a shared item or link is shown before anything makes today’s list; the list is made once the Discover feed shows', async () => {
+  const store = feed.feed.store;
+  const best = discoverItem('Best', 80);
+  const shared = discoverItem('Shared', 60);
+  store.setProfile('- AI');
+  const day = localDate(clock.now());
+
+  const link = await openPage(`#${new URLSearchParams({ add: 'https://example.com/post' })}`, 'discover');
+  await until(() => link.main.querySelector<HTMLInputElement>('input[name="link"]')?.value === 'https://example.com/post');
+  await until(() => pending === 0);
+  assert.ok(!link.requests.includes('POST /api/discover'), link.requests.join('\n'));
+  assert.equal(store.dayMade(day), false, 'shown in Following: no list');
+
+  const page = await openPage(`#item=${shared}`, 'discover');
+  await until(() => readerTitle(page) === 'Shared');
+  await until(() => pending === 0);
+  assert.ok(!page.requests.includes('POST /api/discover'), page.requests.join('\n'));
+  assert.equal(store.dayMade(day), false, 'shown in the reader: no list');
+
+  (page.main.querySelector('.reader-bar button') as HTMLElement).click(); // ← Feed: Discover shows
+  await until(() => page.main.querySelectorAll('.items .pick').length === 2);
+  assert.ok(page.requests.includes('POST /api/discover'));
+  assert.deepEqual(store.picks(day).map((p) => p.id), [best, shared]);
+});
+
+test('the reader shows what changes of an item in neither list (a Discover item not picked today)', async () => {
+  const id = discoverItem('Elsewhere');
+  const page = await openPage(`#item=${id}`);
+  await until(() => readerTitle(page) === 'Elsewhere');
+  await until(() => pending === 0);
+  feed.feed.store.articleSummaryMade(id, 'A fresh summary.', 'Briefing');
+  feed.feed.store.setReaction(id, 'like');
+  refresh(page);
+  await until(() => page.main.querySelector('article.reader .summary')?.textContent!.includes('A fresh summary.'));
+  assert.equal(page.main.querySelector('.reader-bar .react[aria-label="More like this"]')!.getAttribute('aria-pressed'), 'true');
+  assert.ok(page.requests.filter((r) => r === `GET /api/items/${id}`).length >= 2, 'asked for by itself');
+
+  // Gone in the meantime (expired): it stays as it is.
+  feed.feed.store.run('DELETE FROM reactions');
+  assert.equal(feed.feed.store.expire(clock.now() + 30 * 86400, '2000-01-01'), 1);
+  refresh(page);
+  await until(() => pending === 0);
+  assert.equal(readerTitle(page), 'Elsewhere');
+});
+
+test('today’s picks stay in the Discover tab after the profile is removed, with Mark all read', async () => {
+  const store = feed.feed.store;
+  const id = discoverItem('Picked', 80);
+  store.setProfile('- AI');
+  assert.equal(store.makePicks(localDate(clock.now())), 1);
+  store.setProfile('');
+  const page = await openPage('', 'discover');
+  await until(() => page.main.querySelector('.items .pick'));
+  const markAll = () => [...page.main.querySelectorAll('button')].find((b) => b.textContent === 'Mark all read')!;
+  assert.equal(markAll().disabled, false);
+  assert.doesNotMatch(page.main.textContent!, /there is none yet/);
+
+  // All read: no rows, and nothing to mark.
+  store.markRead([id], true);
+  refresh(page);
+  await until(() => page.main.textContent!.includes('All of today’s picks are read.'));
+  assert.equal(markAll().disabled, true);
+});
+
+test('a suggestion made from a profile that was removed since says so', async () => {
+  const store = feed.feed.store;
+  store.setProfile('- AI');
+  store.run("INSERT INTO profile_suggestions (kind, text, reason, base, base_revision, created_at) VALUES ('update', '- AI\n- Evals', 'Liked evals', '- AI', ?, ?)",
+    [store.profileRevision(), clock.now()]);
+  const page = await openPage('');
+  settings(page);
+  await until(() => page.main.querySelector('.suggestion'));
+  assert.equal(page.main.querySelector('.suggestion .bad'), null, 'made from the profile as it is');
+
+  store.setProfile('');
+  refresh(page);
+  await until(() => page.main.querySelector('.suggestion .bad'));
+  assert.match(page.main.querySelector('.suggestion .bad')!.textContent!, /The profile was removed after this was suggested/);
+});
+
+test('a suggestion too long to compare with the profile line by line is shown whole', async () => {
+  const store = feed.feed.store;
+  const long = (word: string) => Array.from({ length: 600 }, (_, i) => `- ${word} ${i}`).join('\n');
+  store.setProfile(long('old'));
+  store.run("INSERT INTO profile_suggestions (kind, text, reason, base, base_revision, created_at) VALUES ('update', ?, 'Long', ?, ?, ?)",
+    [long('new'), long('old'), store.profileRevision(), clock.now()]);
+  const page = await openPage('');
+  settings(page);
+  await until(() => page.main.querySelector('.suggestion'));
+  assert.match(page.main.querySelector('.suggestion')!.textContent!, /Too long to compare line by line/);
+  assert.equal(page.main.querySelector('.suggestion pre.diff')!.textContent, long('new'));
+  assert.equal(page.main.querySelector('.suggestion .removed'), null);
 });

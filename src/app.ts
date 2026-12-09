@@ -148,13 +148,15 @@ export function createApp(deps: Deps): Hono {
 
   // --- reading
 
-  // Discover: the profile, a suggestion waiting, what Claude does, and
-  // today's list once it is made (made: POST /api/discover makes it).
+  // Discover: the profile and its revision (also with none: a suggestion
+  // made from another one says so), a suggestion waiting, what Claude does,
+  // and today's list once it is made (made: POST /api/discover makes it).
   function discoverState() {
     return {
       ...discover.snapshot(),
       sources: store.sources().filter((s) => s.tier === 'discover').length,
       profile: store.profile(),
+      profileRevision: store.profileRevision(),
       suggestion: store.pendingSuggestion(),
       keepDays: DISCOVER_DAYS,
       ...discover.current(),
@@ -228,7 +230,10 @@ export function createApp(deps: Deps): Hono {
     if (!source) return c.json({ error: 'No such source' }, 404);
     if (source.kind === ADDED) throw new ValidationError('Added holds the links added in the Feed; it stays in Following');
     store.setTier(source.id, tier);
-    if (tier === 'discover') discover.wake(true);
+    // Its items not scored yet are scored. Nothing more: the day's list is
+    // made after a sync or by the Discover tab, and items an answer left out
+    // are tried again after the next sync, as always.
+    if (tier === 'discover') discover.wake();
     else summarizer.wake(); // its new videos get their summaries
     return c.json({ ok: true });
   });
@@ -368,17 +373,16 @@ export function createApp(deps: Deps): Hono {
   app.post('/api/profile', async (c) => {
     const { text } = await readJson(c);
     if (typeof text !== 'string' || text.length > MAX_PROFILE) throw new ValidationError(`The profile is text, up to ${MAX_PROFILE.toLocaleString('en')} characters`);
-    store.setProfile(text.trim());
-    discover.wake(); // the items waiting are scored with it
+    if (store.setProfile(text.trim())) discover.wake(); // the items waiting are scored with it
     return c.json({ ok: true, profile: store.profile() });
   });
 
   // Draft pressed: Claude writes a profile in the background, which comes
-  // back as a suggestion.
+  // back as a suggestion. While one is asked for or made, that is the one
+  // (already: true), not a second call.
   app.post('/api/profile/draft', (c) => {
     if (discover.find() === null) return c.json({ error: 'Drafting needs Claude Code, which Feed did not find' }, 409);
-    discover.askDraft();
-    return c.json({ ok: true });
+    return c.json({ ok: true, already: !discover.askDraft() });
   });
 
   app.post('/api/profile/suggestions/:id{[0-9]+}/:decision{accept|dismiss}', (c) => {
