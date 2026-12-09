@@ -219,7 +219,8 @@ function looksLikeFeed(contentType: string, data: Buffer): boolean {
   return start.startsWith('<?xml') || start.startsWith('<rss') || start.startsWith('<feed');
 }
 
-function platformOf(text: string): string | null {
+/** The newsletter platform a page or feed is on, by its traces in it. */
+export function platformOf(text: string): string | null {
   if (text.includes('substackcdn.com') || text.includes('substack.com')) return 'substack';
   if (text.includes('beehiiv')) return 'beehiiv';
   return null;

@@ -160,6 +160,7 @@ export class Saver {
         this.store.saveStarted(id);
         const file = await this.save(job, claude);
         if (this.closed) return;
+        this.summarizer.wake(); // a summary asked for while it was saved, if Save's did not answer it
         this.error = '';
         this.failedAt.delete(id);
         this.log(`saved item ${id} to knowledge: ${file}`);
@@ -169,6 +170,7 @@ export class Saver {
         const message = known ? error.message : `${(error as Error)?.message ?? error}`;
         if (!known) this.log(`save of item ${id}: ${(error as Error)?.stack ?? error}`);
         this.store.saveFailed(id, message, known && error.final);
+        this.summarizer.wake(); // a summary asked for while it was saved runs now
         this.failedAt.set(id, this.syncs);
         this.error = message;
         this.log(`save of item ${id} failed: ${message}`);
@@ -197,6 +199,9 @@ export class Saver {
       return false;
     }
     if (job.state === 'failed') throw new SaveError('The article could not be downloaded', true);
+    // An article added by hand waits for the summary asked for then; one
+    // that failed is made here.
+    if (job.summary_state === 'waiting') return false;
     return job.state === 'ready' && job.content !== null; // otherwise saved during a sync
   }
 
@@ -212,7 +217,7 @@ export class Saver {
       summary = await this.claude(claude, claudeArgs(SUMMARY_MODEL, ARTICLE_SYSTEM),
         articlePrompt({ title: job.title, source: job.source, published: job.published, text }, preset));
       template = preset.name;
-      this.store.articleSummaryMade(job.id, summary, template);
+      this.store.articleSummarySaved(job.id, summary, preset);
     }
 
     const dir = await this.clone();

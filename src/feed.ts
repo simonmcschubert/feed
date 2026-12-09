@@ -6,6 +6,7 @@ import { serve, type ServerType } from '@hono/node-server';
 import { createApp } from './app.ts';
 import type { Config } from './config.ts';
 import { Guard } from './guard.ts';
+import { Links } from './links.ts';
 import { Saver } from './saver.ts';
 import { Store } from './store.ts';
 import { Summarizer, findClaude } from './summarizer.ts';
@@ -46,6 +47,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     syncer,
     summarizer,
     saver,
+    links: new Links(store, summarizer, write),
     guard: () => guard!,
     syncMinutes: config.syncMinutes,
     appDir: options.appDir,

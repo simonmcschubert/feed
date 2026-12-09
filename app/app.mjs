@@ -1,7 +1,8 @@
 // Feed: the three views (Feed, Reader, Settings). The server syncs by itself
 // (on start, then every hour) and when Sync is pressed; it saves articles
-// cleaned up, summarizes videos, and saves items to the knowledge repo when
-// Save is pressed. This page shows what it has.
+// cleaned up, summarizes videos, adds links typed in the Add link field or
+// shared from a phone, and saves items to the knowledge repo when Save is
+// pressed. This page shows what it has.
 import { atTime, linkAttributes, loadOpenInApps, prepareLinks, saveOpenInApps } from './links.mjs';
 import { clock, parseMarkdown } from './markdown.mjs';
 
@@ -33,7 +34,10 @@ const state = {
   reader: null, // the open article or video, with its content
   feedScroll: 0,
   syncing: false, // Sync pressed here, and not answered yet
-  adding: false,
+  adding: false, // a source being added (Settings)
+  // The Add link field: a link being added, why the last one could not be,
+  // and a hint (a link shared from elsewhere, waiting for Enter).
+  link: { adding: false, error: '', note: '' },
   status: '',
 };
 
@@ -127,7 +131,8 @@ async function refreshReader() {
     fresh = await api('GET', `/api/items/${item.id}`);
     if ([...VIDEO_FIELDS, ...SAVE_FIELDS].every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return readChanged;
   } else {
-    const saveChanged = SAVE_FIELDS.some((key) => (item[key] ?? null) !== (open[key] ?? null));
+    const saveChanged = SAVE_FIELDS.some((key) => (item[key] ?? null) !== (open[key] ?? null))
+      || (item.summary_state ?? null) !== (open.summary_state ?? null); // an added article's summary came
     if (!saveChanged && (open.state === 'ready' || item.state === open.state)) return readChanged;
     fresh = item.state === 'ready' ? await api('GET', `/api/items/${item.id}`) : item;
   }
@@ -150,7 +155,7 @@ async function watch() {
   try {
     while (state.summaries.running || state.serverSyncing || state.saves.running) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
-      if (state.syncing || state.adding) continue; // they load and render themselves
+      if (state.syncing || state.adding || state.link.adding) continue; // they load and render themselves
       await refresh();
     }
   } catch {
@@ -178,10 +183,10 @@ function signature() {
 
 // The server syncs every hour; a window left open shows what it found.
 setInterval(() => {
-  if (!document.hidden && !state.syncing && !state.adding) refresh().then(() => watch(), () => {});
+  if (!document.hidden && !state.syncing && !state.adding && !state.link.adding) refresh().then(() => watch(), () => {});
 }, 60_000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !state.syncing && !state.adding) refresh().then(() => watch(), () => {});
+  if (!document.hidden && !state.syncing && !state.adding && !state.link.adding) refresh().then(() => watch(), () => {});
 });
 
 // --- actions --------------------------------------------------------------------------
@@ -192,6 +197,28 @@ function visible() {
 
 function sourceOf(item) {
   return state.sources.find((s) => s.id === item.source_id);
+}
+
+// The sources that are synced: all but the built-in Added.
+function feedSources() {
+  return state.sources.filter((s) => s.kind !== 'added');
+}
+
+// Where an item comes from: a link added by hand names its channel or site.
+function sourceName(item) {
+  return item.source_name || sourceOf(item)?.title || '';
+}
+
+// Shows an item in the feed, selected, turning off the filters that hide it.
+function reveal(id) {
+  const item = state.items.find((i) => i.id === id);
+  if (!item) return null;
+  if (state.source && item.source_id !== state.source) state.source = 0;
+  if (item.read_at && state.show === 'unread') state.show = 'all';
+  state.view = 'feed';
+  state.noting = null;
+  state.selected = Math.max(0, visible().findIndex((i) => i.id === id));
+  return item;
 }
 
 async function openItem(item) {
@@ -386,6 +413,68 @@ async function addSource(address) {
   }
 }
 
+// Adds a link from the Add link field: the server fetches the video and its
+// transcript, or the article, and Claude then summarizes it. The new item
+// (or the one that had the link already) is selected.
+async function addLink(value) {
+  const url = value.trim();
+  if (!url || state.link.adding) return;
+  state.link = { adding: true, error: '', note: '' };
+  render();
+  try {
+    const added = await api('POST', '/api/links', { url });
+    await load();
+    linkInput.value = '';
+    linkInput.blur();
+    state.link.adding = false;
+    reveal(added.id);
+    setStatus(updated());
+    toast(added.existing ? `Already in Feed: ${added.title}` : `Added ${added.title}`, 4000);
+  } catch (error) {
+    state.link.adding = false;
+    state.link.error = error.message;
+  }
+  render();
+  watch();
+}
+
+function focusLinkField() {
+  if (state.view !== 'feed') show('feed');
+  linkInput.focus();
+  linkInput.select();
+}
+
+// Esc in the field: back to the feed's keys.
+function leaveLinkField() {
+  state.link.error = '';
+  state.link.note = '';
+  linkInput.blur();
+  render();
+}
+
+// Opened from /share (the server added what a phone shared): opens the
+// item, or puts the link in the field with why it could not be added, or
+// waiting for Enter when another site sent it.
+function fromShare() {
+  if (!location.hash) return;
+  const params = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, '', location.pathname + location.search);
+  const id = Number(params.get('item'));
+  if (id) {
+    const item = reveal(id);
+    if (item) openItem(item);
+    else toast('The shared item is no longer in Feed', 5000);
+    return;
+  }
+  if (!params.has('add') && !params.has('error')) return;
+  state.view = 'feed';
+  linkInput.value = params.get('add') ?? '';
+  state.link.error = params.get('error') ?? '';
+  state.link.note = state.link.error ? '' : 'Shared from elsewhere: Enter adds it.';
+  render();
+  linkInput.focus();
+}
+
 async function removeSource(source) {
   if (!confirm(`Remove ${source.title} and its items?`)) return;
   try {
@@ -458,7 +547,35 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 
+// The Add link field, made once and kept across renders, so a refresh in
+// the background keeps what is typed, and the focus.
+const linkInput = h('input', {
+  type: 'text', name: 'link', inputmode: 'url', enterkeyhint: 'go', autocomplete: 'off', spellcheck: 'false',
+  placeholder: 'Add a link: a video or an article', 'aria-label': 'Add a link', title: 'a',
+  onkeydown: (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      leaveLinkField();
+    }
+  },
+  oninput: () => {
+    if (!state.link.error && !state.link.note) return;
+    state.link.error = '';
+    state.link.note = '';
+    render();
+  },
+});
+
 function render() {
+  const typing = document.activeElement === linkInput ? [linkInput.selectionStart, linkInput.selectionEnd] : null;
+  renderView();
+  if (typing && linkInput.isConnected) {
+    linkInput.focus({ preventScroll: true });
+    linkInput.setSelectionRange(...typing);
+  }
+}
+
+function renderView() {
   const unread = state.items.filter((i) => !i.read_at).length;
   document.title = unread ? `Feed (${unread})` : 'Feed';
   $('nav').replaceChildren(
@@ -483,7 +600,9 @@ function updated() {
     line = `Updated ${time}` + (failed ? ` · ${failed} ${failed === 1 ? 'source' : 'sources'} failed` : '');
   }
   const { claude, running, waiting, error } = state.summaries;
-  const more = claude && running && waiting ? `summarizing ${waiting} ${waiting === 1 ? 'video' : 'videos'}`
+  const kinds = new Set(state.items.filter((i) => i.summary_state === 'waiting').map((i) => i.kind));
+  const [one, many] = !kinds.has('article') ? ['video', 'videos'] : kinds.has('video') ? ['item', 'items'] : ['article', 'articles'];
+  const more = claude && running && waiting ? `summarizing ${waiting} ${waiting === 1 ? one : many}`
     : claude && error && waiting ? 'a summary failed' : '';
   const saves = state.saves;
   const saving = saves.working !== null ? 'saving to knowledge' : saves.error && saves.waiting ? 'a save failed' : '';
@@ -499,6 +618,7 @@ function renderFeed() {
   const items = visible();
   state.selected = Math.max(0, Math.min(state.selected, items.length - 1));
   const unreadHere = items.filter((i) => !i.read_at).length;
+  linkInput.readOnly = state.link.adding;
   const toolbar = h(
     'div',
     { class: 'toolbar' },
@@ -511,15 +631,23 @@ function renderFeed() {
           h('option', { value: '0' }, 'All sources'),
           state.sources.map((s) => h('option', { value: String(s.id), selected: s.id === state.source }, s.title)))
       : null,
+    h('form', { class: 'add-link', onsubmit: (e) => { e.preventDefault(); addLink(linkInput.value); } },
+      linkInput,
+      h('button', { type: 'submit', disabled: state.link.adding }, state.link.adding ? 'Adding…' : 'Add')),
     h('span', { class: 'grow' }),
     h('button', { onclick: markAllRead, disabled: !unreadHere }, 'Mark all read'),
   );
+  const { adding, error, note } = state.link;
+  const linkLine = adding ? h('p', { class: 'link-line muted', role: 'status' }, 'Adding… Feed fetches the article, or the video and its transcript; Claude summarizes it next.')
+    : error ? h('p', { class: 'link-line bad', role: 'alert' }, error)
+    : note ? h('p', { class: 'link-line muted' }, note)
+    : null;
 
   let body;
-  if (!state.sources.length) {
+  if (!feedSources().length && !state.items.length) {
     body = h('div', { class: 'empty' },
-      h('p', {}, 'No sources yet.'),
-      h('p', { class: 'muted' }, 'Add a YouTube channel, a Substack or any site with an RSS feed in ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); show('settings'); } }, 'Settings'), ' (Ctrl+2).'));
+      h('p', {}, 'Nothing here yet.'),
+      h('p', { class: 'muted' }, 'Add a link above (a), or a YouTube channel, a Substack or any site with an RSS feed in ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); show('settings'); } }, 'Settings'), ' (Ctrl+2).'));
   } else if (!items.length) {
     body = h('div', { class: 'empty' }, h('p', {}, state.show === 'unread' ? 'Nothing unread.' : 'No items yet.'),
       h('p', { class: 'muted' }, state.syncing || state.serverSyncing ? 'Syncing…' : 'Press r to sync.'));
@@ -529,16 +657,16 @@ function renderFeed() {
       state.noting === item.id ? h('li', { class: 'note-row' }, noteForm(item)) : null,
     ]));
   }
-  main.replaceChildren(toolbar, body, h('p', { class: 'hint' }, 'j/k move · enter open · m read · +/- like/dislike · b save · u unread/all · r sync'));
+  main.replaceChildren(...[toolbar, linkLine, body, h('p', { class: 'hint' }, 'j/k move · enter open · a add link · m read · +/- like/dislike · b save · u unread/all · r sync')].filter(Boolean));
   main.querySelector('.items .selected')?.scrollIntoView({ block: 'nearest' });
 }
 
 function feedRow(item, index) {
-  const source = sourceOf(item);
-  const flag = item.kind === 'video'
-    ? (item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing') : null)
-    : item.state === 'failed' ? h('span', { class: 'flag bad', title: item.error || '' }, 'not saved')
-    : item.state !== 'ready' ? h('span', { class: 'flag' }, 'saving')
+  // A link added by hand shows when it was added, as it is sorted by that.
+  const added = sourceOf(item)?.kind === 'added';
+  const flag = item.kind === 'article' && item.state === 'failed' ? h('span', { class: 'flag bad', title: item.error || '' }, 'not saved')
+    : item.kind === 'article' && item.state !== 'ready' ? h('span', { class: 'flag' }, 'saving')
+    : item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing')
     : null;
   return h(
     'li',
@@ -549,7 +677,7 @@ function feedRow(item, index) {
     h('span', { class: item.kind === 'video' ? 'kind video' : 'kind', 'aria-label': item.kind }, item.kind === 'video' ? '▶' : '¶'),
     h('span', { class: 'title' }, item.title),
     flag,
-    h('span', { class: 'meta' }, `${source ? source.title : ''} · ${when(item.published || item.added_at)}`),
+    h('span', { class: 'meta' }, `${sourceName(item)} · ${when(added ? item.added_at : item.published || item.added_at)}`),
     reactionButtons(item),
   );
 }
@@ -632,7 +760,6 @@ function noteForm(item) {
 
 function renderReader() {
   const item = state.reader;
-  const source = sourceOf(item);
   const bar = h('div', { class: 'toolbar reader-bar' },
     h('button', { onclick: () => show('feed'), title: 'Esc' }, '← Feed'),
     h('span', { class: 'grow' }),
@@ -642,23 +769,19 @@ function renderReader() {
   );
   const note = state.noting === item.id ? h('div', { class: 'reader-note' }, noteForm(item)) : null;
   if (item.kind === 'video') {
-    const article = videoReader(item, source);
+    const article = videoReader(item);
     article.querySelector('.meta')?.after(...[saveLine(item)].filter(Boolean));
     main.replaceChildren(...[bar, note, article].filter(Boolean));
     return;
   }
   const words = item.content ? item.content.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length : 0;
-  const meta = [source?.title, when(item.published || item.added_at, true), words ? `${Math.max(1, Math.round(words / 230))} min read` : null].filter(Boolean).join(' · ');
+  const meta = [sourceName(item), when(item.published || item.added_at, true), words ? `${Math.max(1, Math.round(words / 230))} min read` : null].filter(Boolean).join(' · ');
   const article = h('article', { class: 'reader' },
     h('h1', {}, item.title),
     h('p', { class: 'meta' }, meta),
     removedLine(item.removed),
-    saveLine(item));
-  if (item.summary) {
-    article.append(h('section', { class: 'summary' },
-      h('div', { class: 'section-head' }, h('h2', {}, 'Summary'), item.summary_template ? h('span', { class: 'about' }, item.summary_template) : null),
-      h('div', { class: 'content' }, markdownNodes(parseMarkdown(item.summary), item))));
-  }
+    saveLine(item),
+    articleSummary(item));
   if (item.state === 'ready') {
     const content = h('div', { class: 'content' });
     content.innerHTML = item.content; // cleaned by clean.mjs on the server; images are local copies
@@ -683,11 +806,35 @@ function saveLine(item) {
   return null;
 }
 
+// An article's summary: asked for when it was added as a link, or made to
+// save it. null for an article without one.
+function articleSummary(item) {
+  if (!item.summary && !item.summary_state) return null;
+  const section = h('section', { class: 'summary' },
+    h('div', { class: 'section-head' }, h('h2', {}, 'Summary'), item.summary && item.summary_template ? h('span', { class: 'about' }, item.summary_template) : null),
+    summaryNotice(item, 'article'));
+  if (item.summary) section.append(h('div', { class: 'content' }, markdownNodes(parseMarkdown(item.summary), item)));
+  return section;
+}
+
+// Where a summary waiting or failed is; null for any other.
+function summaryNotice(item, what) {
+  const { claude, running, working } = state.summaries;
+  if (item.summary_state === 'waiting') {
+    if (!claude) return h('p', { class: 'notice' }, NO_CLAUDE);
+    if (working === item.id) return h('p', { class: 'notice' }, item.summary ? `Claude is summarizing the ${what} again…` : `Claude is summarizing the ${what}…`);
+    if (item.summary_error) return h('p', { class: 'notice bad' }, `The last try failed: ${item.summary_error}. Feed tries again after the next sync.`);
+    return h('p', { class: 'notice' }, running ? `Claude summarizes the ${what} after the ones before it.` : `Claude summarizes the ${what} after the next sync.`);
+  }
+  if (item.summary_state === 'failed') return h('p', { class: 'notice bad' }, `The summary failed: ${item.summary_error || 'unknown error'}.`);
+  return null;
+}
+
 // A video: its summary, then its transcript.
-function videoReader(item, source) {
+function videoReader(item) {
   const transcript = item.transcript;
   const length = transcript ? transcript.paragraphs.at(-1)[0] : 0;
-  const meta = [source?.title, when(item.published || item.added_at, true), length ? `${Math.max(1, Math.round(length / 60))} min video` : null];
+  const meta = [sourceName(item), when(item.published || item.added_at, true), length ? `${Math.max(1, Math.round(length / 60))} min video` : null];
   const article = h('article', { class: 'reader video' },
     h('h1', {}, item.title),
     h('p', { class: 'meta' }, meta.filter(Boolean).join(' · ')));
@@ -708,7 +855,7 @@ function videoReader(item, source) {
 }
 
 function summarySection(item) {
-  const { claude, on, running, working } = state.summaries;
+  const { claude, on } = state.summaries;
   const head = h('div', { class: 'section-head' }, h('h2', {}, 'Summary'),
     item.summary_template && item.summary ? h('span', { class: 'about' }, item.summary_template) : null);
   if (claude && state.templates.length) {
@@ -721,17 +868,9 @@ function summarySection(item) {
     );
   }
   const section = h('section', { class: 'summary' }, head);
-  const waiting = item.summary_state === 'waiting';
-  if (waiting && !claude) {
-    section.append(h('p', { class: 'notice' }, NO_CLAUDE));
-  } else if (waiting && working === item.id) {
-    section.append(h('p', { class: 'notice' }, item.summary ? 'Claude is summarizing the video again…' : 'Claude is summarizing the video…'));
-  } else if (waiting && item.summary_error) {
-    section.append(h('p', { class: 'notice bad' }, `The last try failed: ${item.summary_error}. Feed tries again after the next sync.`));
-  } else if (waiting) {
-    section.append(h('p', { class: 'notice' }, running ? 'Claude summarizes the video after the ones before it.' : 'Claude summarizes the video after the next sync.'));
-  } else if (item.summary_state === 'failed') {
-    section.append(h('p', { class: 'notice bad' }, `The summary failed: ${item.summary_error || 'unknown error'}.`));
+  const notice = summaryNotice(item, 'video');
+  if (notice) {
+    section.append(notice);
   } else if (!item.summary) {
     section.append(h('p', { class: 'notice' }, !claude ? NO_CLAUDE
       : !state.templates.length ? 'Add a template in Settings to summarize videos.'
@@ -796,25 +935,26 @@ function renderSettings() {
     input,
     h('button', { type: 'submit', disabled: state.adding }, state.adding ? 'Adding…' : 'Add'));
 
-  const sources = state.sources.length
-    ? h('ul', { class: 'sources' }, state.sources.map((s) => h('li', {},
-        h('div', { class: 'grow' },
-          h('div', { class: 'name' }, s.title),
-          h('div', { class: s.error ? 'meta bad' : 'meta' },
-            [s.kind === 'youtube' ? 'YouTube' : s.site, KIND_NAMES[s.kind],
-              s.error ? `failed: ${s.error}` : s.synced_at ? `synced ${when(s.synced_at, true)}` : 'not synced yet'].join(' · '))),
-        h('label', { class: 'toggle auto-save', title: 'Save each new item of this source to knowledge' },
-          h('input', { type: 'checkbox', checked: s.auto_save, onchange: (e) => setAutoSave(s, e.target.checked) }),
-          h('span', {}, 'Auto-save')),
-        h('button', { onclick: () => removeSource(s) }, 'Remove'))))
-    : h('p', { class: 'muted' }, 'No sources yet.');
+  // Added, the built-in source of links added by hand, is listed last; it
+  // is not synced and cannot be removed.
+  const sources = h('ul', { class: 'sources' }, state.sources.map((s) => h('li', {},
+    h('div', { class: 'grow' },
+      h('div', { class: 'name' }, s.title),
+      h('div', { class: s.error ? 'meta bad' : 'meta' },
+        s.kind === 'added' ? 'Built in: the links added in the Feed (a) or shared from a phone · not synced'
+          : [s.kind === 'youtube' ? 'YouTube' : s.site, KIND_NAMES[s.kind],
+            s.error ? `failed: ${s.error}` : s.synced_at ? `synced ${when(s.synced_at, true)}` : 'not synced yet'].join(' · '))),
+    h('label', { class: 'toggle auto-save', title: 'Save each new item of this source to knowledge' },
+      h('input', { type: 'checkbox', checked: s.auto_save, onchange: (e) => setAutoSave(s, e.target.checked) }),
+      h('span', {}, 'Auto-save')),
+    s.kind === 'added' ? null : h('button', { onclick: () => removeSource(s) }, 'Remove'))));
 
   const every = state.syncMinutes ? `every ${state.syncMinutes === 60 ? 'hour' : `${state.syncMinutes} minutes`}` : 'only when it starts';
   main.replaceChildren(h('div', { class: 'settings' },
     h('h2', {}, 'Sources'),
     sources,
     form,
-    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
+    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary. A single link goes in the Add link field of the Feed instead, and is listed under Added. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
     h('h2', {}, 'Summaries'),
     summarySettings(),
     h('h2', {}, 'Knowledge'),
@@ -835,7 +975,7 @@ function renderSettings() {
     h('h2', {}, 'Keys'),
     h('table', { class: 'keys' }, KEYS.map(([key, what]) => h('tr', {}, h('td', {}, h('kbd', {}, key)), h('td', {}, what)))),
   ));
-  if (!state.sources.length && !state.adding) input.focus();
+  if (!feedSources().length && !state.adding) input.focus();
 }
 
 // Settings > Summaries: summaries of new videos on or off, and the
@@ -910,6 +1050,7 @@ const KEYS = [
   ['Ctrl+1 / Ctrl+2', 'Feed / Settings'],
   ['j / k', 'Next / previous item (also ↓ / ↑)'],
   ['Enter / o', 'Open the item: an article, or a video with its summary'],
+  ['a', 'Add a link: a video or an article (Enter adds, Esc leaves the field)'],
   ['m', 'Mark read or unread'],
   ['+ / -', 'More / less like this (👍 / 👎); again: neither'],
   ['b', 'Save to knowledge, with a note (Enter saves, Esc cancels)'],
@@ -955,6 +1096,8 @@ addEventListener('keydown', (event) => {
   }
   // Keys typed into a field stay there; a radio or checkbox (Settings) has no use for them.
   if (event.ctrlKey || event.altKey || event.metaKey || event.target.closest('input:not([type="radio"], [type="checkbox"]), select, textarea')) return;
+  // Enter and Space press the focused button or link.
+  if ((event.key === 'Enter' || event.key === ' ') && event.target.closest('button, a[href], summary, [role="button"]')) return;
   const key = event.key;
   if (key === 'r') return void sync();
   if (state.view === 'feed') {
@@ -969,12 +1112,14 @@ addEventListener('keydown', (event) => {
     else if (key === '+' && item) react(item, 'like');
     else if (key === '-' && item) react(item, 'dislike');
     else if (key === 'b' && item) askNote(item);
+    else if (key === 'a') focusLinkField();
     else if (key === 'u') { state.show = state.show === 'unread' ? 'all' : 'unread'; render(); }
     else return;
     event.preventDefault();
   } else if (state.view === 'reader') {
     const item = state.reader;
     if (key === 'Escape') show('feed');
+    else if (key === 'a') focusLinkField();
     else if (key === 'm') setRead(item, !item.read_at);
     else if (key === '+') react(item, 'like');
     else if (key === '-') react(item, 'dislike');
@@ -1011,5 +1156,7 @@ state.openInApps = loadOpenInApps(storage());
   }
   setStatus(updated());
   render();
+  fromShare();
+  addEventListener('hashchange', fromShare);
   watch();
 })();

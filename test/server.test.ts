@@ -254,7 +254,7 @@ describe('sources and sync', () => {
       steps.fetchEntries = real;
     }
     const state = await feed.api('GET', '/api/state');
-    assert.deepEqual([state.sources, state.items], [[], []]);
+    assert.deepEqual([state.sources.map((s: { kind: string }) => s.kind), state.items], [['added'], []], 'only the built-in Added is left');
   });
 
   test('pressing Sync while a sync runs answers with that sync', async () => {
@@ -361,7 +361,7 @@ describe('articles', () => {
     assert.ok(fs.readdirSync(feed.feed.store.images).length);
     await feed.api('DELETE', `/api/sources/${source.id}`);
     const state = await feed.api('GET', '/api/state');
-    assert.deepEqual([state.sources, state.items], [[], []]);
+    assert.deepEqual([state.sources.map((s: { kind: string }) => s.kind), state.items], [['added'], []], 'only the built-in Added is left');
     assert.deepEqual(fs.readdirSync(feed.feed.store.images), []);
   });
 
@@ -655,7 +655,7 @@ describe('import from omarchy-feed', () => {
     assert.deepEqual(second.sources, { added: 0, skipped: 1, failed: [] });
     assert.deepEqual(second.templates, { added: 0, replaced: 0, skipped: 2 });
     assert.equal(web.requests.length, requests, 'a source already there is not looked up again');
-    assert.equal((await feed.api('GET', '/api/state')).sources.length, 2);
+    assert.equal((await feed.api('GET', '/api/state')).sources.length, 3, 'two and the built-in Added');
     const briefing = feed.feed.store.templates().find((t) => t.name === 'Briefing')!;
     feed.feed.store.changeTemplate(briefing.id, 'Briefing', 'Edited in Feed.');
     const third = await feed.api('POST', '/api/import', { templates: [{ name: 'Briefing', prompt: TEMPLATES[0][1] }] });

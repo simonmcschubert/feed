@@ -1,13 +1,17 @@
-// Summaries of videos, and of articles when they are saved (saver.ts),
-// written by Claude Code (claude -p) on the Claude subscription of the
-// account in CLAUDE_CONFIG_DIR (from the server's environment; ~/.claude
-// without it).
+// Summaries of videos, of articles added as links (links.ts), and of
+// articles when they are saved (saver.ts), written by Claude Code
+// (claude -p) on the Claude subscription of the account in
+// CLAUDE_CONFIG_DIR (from the server's environment; ~/.claude without it).
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { htmlToMarkdown } from './knowledge.ts';
 import { Processes, lastLine } from './process.ts';
 import type { Store, Template, VideoToSummarize } from './store.ts';
+import { clockTime } from './transcripts.ts';
+
+export { clockTime };
 
 export const SUMMARY_MODEL = 'claude-opus-5-5';
 export const SUMMARY_SECONDS = 600; // longest Claude Code may take for one
@@ -48,17 +52,6 @@ export function findClaude(): string | null {
     }
   }
   return null;
-}
-
-/** 4:05, or 1:02:30 from an hour on: how transcripts and summaries write a
- * moment in the video. */
-export function clockTime(seconds: number): string {
-  const total = Math.trunc(seconds);
-  const hours = Math.floor(total / 3600);
-  const rest = total % 3600;
-  const mm = Math.floor(rest / 60);
-  const ss = String(rest % 60).padStart(2, '0');
-  return hours ? `${hours}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`;
 }
 
 /** What Claude is given: the video's transcript, then the template. */
@@ -138,12 +131,13 @@ export async function askClaude(processes: Processes, claude: string, args: stri
   }
 }
 
-/** Summarizes videos with Claude Code: the new ones when summaries are on,
- * and those asked for in the reader. One at a time, in rounds that a sync or
- * an ask starts. A failure ends the round, so Claude Code that cannot run
- * (not logged in, say) is tried again after the next sync, not once for
- * every video; after MAX_ATTEMPTS a video waits no more. Closing (the server
- * stopping) stops a summary without counting it. */
+/** Summarizes with Claude Code: new videos when summaries are on, videos
+ * asked for in the reader, and links added by hand (videos and articles).
+ * One at a time, in rounds that a sync or an ask starts. A failure ends the
+ * round, so Claude Code that cannot run (not logged in, say) is tried again
+ * after the next sync, not once for every item; after MAX_ATTEMPTS an item
+ * waits no more. Closing (the server stopping) stops a summary without
+ * counting it. */
 export class Summarizer {
   private loop: Promise<void> | null = null;
   private wanted = false;
@@ -202,38 +196,38 @@ export class Summarizer {
     }
   }
 
-  /** Summarizes the videos waiting, until none is left or one fails. */
+  /** Summarizes the items waiting, until none is left or one fails. */
   private async round(): Promise<void> {
     const claude = this.find();
     while (claude && !this.closed) {
-      const video = this.store.nextSummary();
-      if (!video) return;
-      this.working = video.id;
+      const job = this.store.nextSummary();
+      if (!job) return;
+      this.working = job.id;
       let summary: string;
       let template: Template | null;
       try {
-        template = (video.template_id !== null && this.store.template(video.template_id)) || this.store.defaultTemplate();
+        template = (job.template_id !== null && this.store.template(job.template_id)) || this.store.defaultTemplate();
         if (!template) throw new SummaryError('there is no template to follow; add one in Settings');
-        summary = await this.summarize(claude, summaryPrompt(video, template));
+        summary = job.kind === 'video'
+          ? await askClaude(this.processes, claude, claudeArgs(), summaryPrompt(job, template))
+          : await askClaude(this.processes, claude, claudeArgs(SUMMARY_MODEL, ARTICLE_SYSTEM),
+            articlePrompt({ title: job.title, source: job.source, published: job.published, text: htmlToMarkdown(job.content) }, template));
       } catch (error) {
         if (!(error instanceof SummaryError)) throw error;
         if (this.closed) return; // stopped with the server; tried again next time
-        this.store.summaryFailed(video.id, video.asked_at, error.message);
+        if (job.kind === 'video') this.store.summaryFailed(job.id, job.asked_at, error.message);
+        else this.store.articleSummaryFailed(job.id, job.asked_at, error.message);
         this.error = error.message;
-        this.log(`summary of item ${video.id} failed: ${error.message}`);
+        this.log(`summary of item ${job.id} failed: ${error.message}`);
         return;
       } finally {
         this.working = null;
       }
       if (this.closed) return;
-      this.store.summaryMade(video.id, video.asked_at, summary, template.name);
+      if (job.kind === 'video') this.store.summaryMade(job.id, job.asked_at, summary, template);
+      else this.store.articleSummaryAnswered(job.id, job.asked_at, summary, template.name);
       this.error = '';
-      this.log(`summarized item ${video.id} with ${template.name}`);
+      this.log(`summarized item ${job.id} with ${template.name}`);
     }
-  }
-
-  /** Claude Code's answer to a prompt. Throws SummaryError. */
-  private summarize(claude: string, prompt: string): Promise<string> {
-    return askClaude(this.processes, claude, claudeArgs(), prompt);
   }
 }
