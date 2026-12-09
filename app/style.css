@@ -305,6 +305,100 @@ main {
   color: var(--red);
 }
 
+/* 👍, 👎 and Save, in a row of the feed and in the reader. Not pressed,
+   the emoji are grey. */
+.reactions {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+}
+
+.react {
+  padding: 0 4px;
+  border-color: transparent;
+  background: none;
+  font-size: 13px;
+  line-height: 1.4;
+  filter: grayscale(1);
+  opacity: 0.5;
+}
+
+.react:hover:not(:disabled) {
+  border-color: transparent;
+  opacity: 1;
+}
+
+.react.on {
+  filter: none;
+  opacity: 1;
+}
+
+.reactions .save {
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  background: none;
+  border-color: transparent;
+}
+
+.reactions .save.bad {
+  color: var(--red);
+}
+
+.reactions :is(.saved, .saving) {
+  padding: 0 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* In the feed, the same width in each row, so the meta lines up; a long
+   topic is cut, and shows in full on hover. */
+.item .reactions {
+  width: 14.5em;
+}
+
+.item .reactions :is(.save, .saved, .saving) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reactions .saved {
+  color: var(--green);
+}
+
+.reactions .saving {
+  color: var(--yellow);
+}
+
+/* In the feed, buttons not pressed show on the selected row and under the
+   pointer only. */
+@media (hover: hover) {
+  .item:not(:hover, .selected) :is(.react:not(.on), .save:not(.bad)) {
+    visibility: hidden;
+  }
+}
+
+/* Save: the note on why it matters. */
+.note-row {
+  padding: 2px 12px 10px calc(24px + 1.2em);
+}
+
+.note-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.note-form input {
+  flex: 1;
+  min-width: 12em;
+  background: var(--sunken);
+}
+
 .empty {
   padding: 40px 12px;
 }
@@ -481,6 +575,58 @@ main {
 .reader .content,
 .reader .notice {
   margin: 40px 0 0;
+}
+
+.reader-bar .reactions {
+  gap: 6px;
+}
+
+.reader-bar .react {
+  padding: 4px 8px;
+  font-size: 14px;
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.reader-bar .react.on {
+  border-color: var(--accent);
+}
+
+.reader-bar .save {
+  padding: 4px 10px;
+  font-size: inherit;
+  color: var(--fg);
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.reader-bar .save:hover {
+  color: var(--fg-strong);
+  border-color: var(--fg-muted);
+}
+
+.reader-bar :is(.saved, .saving) {
+  font-size: 13px;
+}
+
+.reader-note {
+  max-width: 680px;
+  margin: 0 auto 8px;
+}
+
+.reader .save-line {
+  margin: 4px 0 0;
+  font: var(--reader-meta);
+  font-size: 13px;
+  color: var(--green);
+}
+
+.reader .save-line.muted {
+  color: var(--fg-muted);
+}
+
+.reader .save-line.bad {
+  color: var(--red);
 }
 
 .content {
@@ -805,6 +951,13 @@ main {
 .add input {
   flex: 1;
   background: var(--sunken);
+}
+
+.sources .auto-save {
+  flex: none;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--fg-muted);
 }
 
 .keys td {

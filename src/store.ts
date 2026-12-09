@@ -27,7 +27,7 @@ export const clock = { now: (): number => Math.floor(Date.now() / 1000) };
 
 // Each entry upgrades the schema by one version (PRAGMA user_version); later
 // versions add to the end, so a database of any age catches up.
-const MIGRATIONS = [
+export const MIGRATIONS = [
   `
 CREATE TABLE sources (
   id INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: a stale page must not remove a newer source
@@ -83,7 +83,45 @@ CREATE TABLE templates (
   prompt TEXT NOT NULL         -- what the summary is to say
 );
 `,
+  `
+ALTER TABLE sources ADD COLUMN auto_save INTEGER NOT NULL DEFAULT 0;  -- Settings > Sources: its new items are saved
+CREATE TABLE reactions (
+  item_id INTEGER PRIMARY KEY, -- no reference: kept when the item and its source are deleted
+  item_key TEXT NOT NULL,
+  source_id INTEGER NOT NULL,
+  source_title TEXT NOT NULL,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  kind TEXT NOT NULL,          -- article | video
+  reaction TEXT,               -- like | dislike | NULL
+  saved INTEGER NOT NULL DEFAULT 0,  -- Save pressed
+  note TEXT,                   -- written when saving
+  knowledge_path TEXT,         -- the file in the knowledge repo, once saved
+  reacted_at INTEGER NOT NULL,
+  snapshot TEXT NOT NULL       -- the start of the summary or the text, for when the item is gone
+);
+CREATE TABLE saves (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,         -- waiting | saving | saved | failed
+  auto INTEGER NOT NULL,       -- 1: by the source's Auto-save
+  note TEXT,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,  -- failed tries since Save was pressed
+  asked_at INTEGER NOT NULL,
+  saved_on TEXT,               -- YYYY-MM-DD, fixed at the first try
+  topic TEXT,                  -- picked by Claude at the first try
+  tags TEXT,                   -- JSON list
+  path TEXT                    -- in the knowledge repo, fixed at the first try
+);
+CREATE TABLE article_summaries (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  summary TEXT NOT NULL,       -- Markdown, from Claude Code
+  template TEXT NOT NULL
+);
+`,
 ];
+
+export const SNAPSHOT_CHARS = 500; // kept of an item's summary or text with a reaction
 
 // The templates Feed starts with, the first the default; Settings > Summaries
 // changes them.
@@ -139,6 +177,44 @@ export interface Source {
   added_at: number;
   synced_at: number | null;
   error: string | null;
+  auto_save: number;
+}
+
+export type Reaction = 'like' | 'dislike';
+export const REACTIONS: readonly Reaction[] = ['like', 'dislike'];
+
+/** What saving an item needs (saver.ts). */
+export interface SaveJob {
+  id: number;
+  kind: string;
+  state: string; // the item's
+  title: string;
+  url: string;
+  published: number | null;
+  added_at: number;
+  source: string;
+  content: string | null; // a cleaned article
+  transcript: Transcript | null;
+  transcript_error: string | null;
+  first_failed: number | null;
+  summary: string | null;
+  summary_template: string | null;
+  summary_state: string | null; // a video's: waiting | ready | failed | NULL
+  summary_error: string | null;
+  save_state: string;
+  auto: number;
+  note: string | null;
+  attempts: number;
+  asked_at: number;
+  saved_on: string | null;
+  topic: string | null;
+  tags: string[] | null;
+  path: string | null;
+}
+
+/** The start of a text without its markup, for a reaction's snapshot. */
+export function snapshotOf(text: string | null | undefined): string {
+  return Array.from(cleanText(text)).slice(0, SNAPSHOT_CHARS).join('');
 }
 
 export interface Template {
@@ -176,6 +252,8 @@ export class Store {
     this.db.exec('PRAGMA foreign_keys=ON');
     this.db.exec('PRAGMA busy_timeout=5000');
     this.migrate();
+    // A save stopped with the server is tried again, not counted.
+    this.run("UPDATE saves SET state = 'waiting' WHERE state = 'saving'");
     // Once: the templates removed later do not come back.
     if (this.setting('templates') === null) {
       const added = TEMPLATES.map(([name, prompt]) => this.addTemplate(name, prompt));
@@ -332,6 +410,7 @@ export class Store {
     return this.transaction(() => {
       let added = 0;
       const first = !this.query('SELECT 1 FROM items WHERE source_id = ? LIMIT 1', [sourceId]).length;
+      const autoSave = this.source(sourceId)!.auto_save === 1;
       entries.forEach((entry, index) => {
         if (this.query('SELECT 1 FROM items WHERE source_id = ? AND key = ?', [sourceId, entry.key]).length) return;
         let state: string;
@@ -341,11 +420,14 @@ export class Store {
         else if (entry.kind === 'video') state = 'video';
         else if (entry.content && cleanText(entry.content).length >= FULL_TEXT_CHARS) [state, raw, rawIsPage] = ['clean', entry.content, 0];
         else state = 'fetch';
-        this.run(
+        const { lastInsertRowid: id } = this.run(
           'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [sourceId, entry.key, entry.kind, state, entry.title || entry.url, entry.url, entry.published, clock.now(), raw, rawIsPage],
         );
-        if (state !== 'seen') added++;
+        if (state === 'seen') return;
+        added++;
+        // Auto-save: each new item, once it has its summary (saver.ts).
+        if (autoSave) this.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'waiting', 1, ?)", [id, clock.now()]);
       });
       this.run('UPDATE sources SET synced_at = ?, error = NULL WHERE id = ?', [clock.now(), sourceId]);
       return added;
@@ -373,22 +455,32 @@ export class Store {
     return { tries: MAX_ATTEMPTS, auto: this.summariesOn() ? 1 : 0, since: clock.now() - SUMMARY_DAYS * 86400 };
   }
 
+  // An item's reaction and save, over reactions r and saves s.
+  static REACTION_FIELDS =
+    'r.reaction, s.state AS save_state, s.error AS save_error, s.attempts AS save_attempts,' +
+    ' s.auto AS save_auto, s.topic AS save_topic, s.path AS save_path';
+  static REACTION_JOINS = ' LEFT JOIN saves s ON s.item_id = i.id LEFT JOIN reactions r ON r.item_id = i.id';
+
   items(): Row[] {
     return this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error,' +
-        ` ${Store.SUMMARY_STATE} FROM items i LEFT JOIN videos v ON v.item_id = i.id WHERE i.state != 'seen'` +
+        ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS} FROM items i LEFT JOIN videos v ON v.item_id = i.id` +
+        `${Store.REACTION_JOINS} WHERE i.state != 'seen'` +
         ' ORDER BY COALESCE(i.published, i.added_at) DESC, i.id DESC',
       this.waiting(),
     );
   }
 
-  /** An item with its article, or a video with its transcript and summary. */
+  /** An item with its article, or a video with its transcript and summary;
+   * an article saved to knowledge has a summary too. */
   item(id: number): Row | null {
     const rows = this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at,' +
-        ' i.error, i.content, i.removed, v.transcript, v.transcript_error, v.summary, v.summary_template,' +
-        ` v.summary_error, ${Store.SUMMARY_STATE} FROM items i LEFT JOIN videos v ON v.item_id = i.id` +
-        " WHERE i.id = :id AND i.state != 'seen'",
+        ' i.error, i.content, i.removed, v.transcript, v.transcript_error,' +
+        ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
+        ` v.summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
+        ' FROM items i LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
+        `${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
       { ...this.waiting(), id },
     );
     if (!rows.length) return null;
@@ -553,18 +645,167 @@ export class Store {
     );
   }
 
+  // --- reactions and saves: 👍 and 👎 are kept in reactions, with what is
+  // needed to learn from them after the item is deleted. Save keeps the item
+  // in the knowledge repo (saver.ts) and counts as 👍.
+
+  setAutoSave(sourceId: number, on: boolean): boolean {
+    return this.run('UPDATE sources SET auto_save = ? WHERE id = ?', [on ? 1 : 0, sourceId]).changes > 0;
+  }
+
+  /** An item as a reaction keeps it; null when there is no such item. */
+  private reactionItem(id: number) {
+    const rows = this.query<{
+      id: number; key: string; source_id: number; source_title: string; title: string; url: string; kind: string;
+      content: string | null; summary: string | null; transcript: string | null;
+    }>(
+      'SELECT i.id, i.key, i.source_id, so.title AS source_title, i.title, i.url, i.kind, i.content,' +
+        ' COALESCE(v.summary, a.summary) AS summary, v.transcript FROM items i JOIN sources so ON so.id = i.source_id' +
+        ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
+        " WHERE i.id = ? AND i.state != 'seen'",
+      [id],
+    );
+    if (!rows.length) return null;
+    const item = rows[0];
+    const spoken = item.transcript ? (JSON.parse(item.transcript) as Transcript).paragraphs.map(([, text]) => text).join(' ') : null;
+    return { ...item, snapshot: snapshotOf(item.summary ?? item.content ?? spoken ?? '') };
+  }
+
+  private keepReaction(item: NonNullable<ReturnType<Store['reactionItem']>>, reaction: Reaction | null, saved: boolean, note: string | null): void {
+    this.run(
+      'INSERT INTO reactions (item_id, item_key, source_id, source_title, title, url, kind, reaction, saved, note, reacted_at, snapshot)' +
+        ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO UPDATE SET reaction = excluded.reaction,' +
+        ' saved = MAX(saved, excluded.saved), note = COALESCE(excluded.note, note), reacted_at = excluded.reacted_at,' +
+        ' snapshot = excluded.snapshot, title = excluded.title, url = excluded.url, source_title = excluded.source_title',
+      [item.id, item.key, item.source_id, item.source_title, item.title, item.url, item.kind, reaction, saved ? 1 : 0, note, clock.now(), item.snapshot],
+    );
+  }
+
+  /** 👍, 👎, or neither (null). False for no such item. */
+  setReaction(id: number, reaction: Reaction | null): boolean {
+    return this.transaction(() => {
+      const item = this.reactionItem(id);
+      if (!item) return false;
+      if (reaction) {
+        this.keepReaction(item, reaction, false, null);
+      } else {
+        this.run('UPDATE reactions SET reaction = NULL, reacted_at = ? WHERE item_id = ?', [clock.now(), id]);
+        this.run('DELETE FROM reactions WHERE item_id = ? AND reaction IS NULL AND saved = 0', [id]);
+      }
+      return true;
+    });
+  }
+
+  /** Save pressed: the item is saved to knowledge with the note, and gets 👍.
+   * Returns the save's state: waiting when asked now (again after a failure),
+   * saving or saved when it already is; null for no such item. */
+  askSave(id: number, note: string | null): string | null {
+    return this.transaction(() => {
+      const item = this.reactionItem(id);
+      if (!item) return null;
+      const before = this.query<{ state: string }>('SELECT state FROM saves WHERE item_id = ?', [id])[0]?.state;
+      const asked = before !== 'saved' && before !== 'saving';
+      if (asked) {
+        this.run(
+          "INSERT INTO saves (item_id, state, auto, note, asked_at) VALUES (?, 'waiting', 0, ?, ?) ON CONFLICT (item_id) DO UPDATE" +
+            " SET state = 'waiting', auto = 0, note = excluded.note, error = NULL, attempts = 0, asked_at = excluded.asked_at",
+          [id, note, clock.now()],
+        );
+      }
+      this.keepReaction(item, 'like', true, asked ? note : null);
+      return asked ? 'waiting' : before;
+    });
+  }
+
+  /** The saves to try now, the first asked first: those waiting, and (after
+   * a sync) those failed fewer than MAX_ATTEMPTS times. */
+  savesToDo(retryFailed = true): number[] {
+    return this.query<{ item_id: number }>(
+      "SELECT item_id FROM saves WHERE state = 'waiting' OR (? AND state = 'failed' AND attempts < ?) ORDER BY asked_at, item_id",
+      [retryFailed ? 1 : 0, MAX_ATTEMPTS],
+    ).map((r) => r.item_id);
+  }
+
+  waitingSaves(): number {
+    return this.savesToDo(true).length;
+  }
+
+  /** Everything saving an item needs; null when it is no longer to be saved. */
+  saveJob(id: number): SaveJob | null {
+    const rows = this.query<Record<string, unknown>>(
+      'SELECT i.id, i.kind, i.state, i.title, i.url, i.published, i.added_at, so.title AS source, i.content,' +
+        ' v.transcript, v.transcript_error, v.first_failed, COALESCE(v.summary, a.summary) AS summary,' +
+        ` COALESCE(v.summary_template, a.template) AS summary_template, ${Store.SUMMARY_STATE}, v.summary_error,` +
+        ' s.state AS save_state, s.auto, s.note, s.attempts, s.asked_at, s.saved_on, s.topic, s.tags, s.path' +
+        ' FROM saves s JOIN items i ON i.id = s.item_id JOIN sources so ON so.id = i.source_id' +
+        ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id' +
+        " WHERE s.item_id = :id AND i.state != 'seen'",
+      { ...this.waiting(), id },
+    );
+    if (!rows.length) return null;
+    const row = rows[0];
+    return {
+      ...row,
+      transcript: row.transcript ? JSON.parse(row.transcript as string) : null,
+      tags: row.tags ? JSON.parse(row.tags as string) : null,
+    } as SaveJob;
+  }
+
+  saveStarted(id: number): void {
+    this.run("UPDATE saves SET state = 'saving' WHERE item_id = ?", [id]);
+  }
+
+  /** Keeps what a save fixed at its first try, so a later try writes the
+   * same file. */
+  saveFixed(id: number, fields: { saved_on?: string; topic?: string; tags?: string[]; path?: string }): void {
+    for (const [key, value] of Object.entries(fields)) {
+      if (!['saved_on', 'topic', 'tags', 'path'].includes(key)) throw new Error(`not a save field: ${key}`);
+      this.run(`UPDATE saves SET ${key} = ? WHERE item_id = ?`, [Array.isArray(value) ? JSON.stringify(value) : value, id]);
+    }
+  }
+
+  /** A failed save: tried again after the next sync, MAX_ATTEMPTS times in
+   * all, then when Save is pressed again. `final`: no use trying again. */
+  saveFailed(id: number, error: string, final = false): void {
+    this.run(
+      "UPDATE saves SET state = 'failed', error = ?, attempts = CASE WHEN ? THEN MAX(attempts, ?) ELSE attempts + 1 END WHERE item_id = ?",
+      [error, final ? 1 : 0, MAX_ATTEMPTS, id],
+    );
+  }
+
+  saveDone(id: number, filePath: string, summary: string): void {
+    this.transaction(() => {
+      this.run("UPDATE saves SET state = 'saved', error = NULL, path = ? WHERE item_id = ?", [filePath, id]);
+      this.run('UPDATE reactions SET knowledge_path = ?, snapshot = ? WHERE item_id = ?', [filePath, snapshotOf(summary), id]);
+    });
+  }
+
+  articleSummaryMade(id: number, summary: string, template: string): void {
+    this.run(
+      'INSERT INTO article_summaries (item_id, summary, template) VALUES (?, ?, ?)' +
+        ' ON CONFLICT (item_id) DO UPDATE SET summary = excluded.summary, template = excluded.template',
+      [id, summary, template],
+    );
+  }
+
   removeImages(id: number): void {
     fs.rmSync(path.join(this.images, String(Math.trunc(id))), { recursive: true, force: true });
   }
 
-  /** Deletes items read before `before`; keeps the seen markers. */
+  /** Deletes items read before `before`; keeps the seen markers. An item
+   * waiting to be saved, being saved, or failed but tried again after the
+   * next sync stays until it is saved; reactions stay (they are not items'). */
   prune(before: number): number {
-    const ids = this.query<{ id: number }>("SELECT id FROM items WHERE read_at IS NOT NULL AND read_at < ? AND state != 'seen'", [before]).map((r) => r.id);
+    const ids = this.query<{ id: number }>(
+      "SELECT id FROM items WHERE read_at IS NOT NULL AND read_at < ? AND state != 'seen'" +
+        " AND id NOT IN (SELECT item_id FROM saves WHERE state IN ('waiting', 'saving') OR (state = 'failed' AND attempts < ?))",
+      [before, MAX_ATTEMPTS],
+    ).map((r) => r.id);
     this.transaction(() => {
       for (const id of ids) {
         // A small marker stays, so the entry is not added again.
         this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL WHERE id = ?", [id]);
-        this.run('DELETE FROM videos WHERE item_id = ?', [id]);
+        for (const table of ['videos', 'saves', 'article_summaries']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
       }
     });
     for (const id of ids) this.removeImages(id);

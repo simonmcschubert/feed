@@ -283,7 +283,7 @@ describe('sources and sync', () => {
     const { network } = await import('../src/fetch.ts');
     network.allowPrivate = true;
     const logs: string[] = [];
-    const running = await start({ port: 0, dataDir: path.join(dir, 'data'), dev: true, publicOrigin: null, owner: null, syncMinutes: 0.0005 as number }, { log: (l) => logs.push(l), findClaude: () => null });
+    const running = await start({ port: 0, dataDir: path.join(dir, 'data'), dev: true, publicOrigin: null, owner: null, syncMinutes: 0.0005 as number, knowledgeDir: path.join(dir, 'knowledge'), knowledgeRemote: null }, { log: (l) => logs.push(l), findClaude: () => null });
     t.after(() => running.close());
     for (let i = 0; i < 100 && logs.filter((l) => l.startsWith('sync:')).length < 2; i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(logs.filter((l) => l.startsWith('sync:')).length >= 2, logs.join('\n'));

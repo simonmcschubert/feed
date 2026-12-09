@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { imageType } from '../src/articles.ts';
-import { MAX_ATTEMPTS, Store } from '../src/store.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { MAX_ATTEMPTS, MIGRATIONS, Store } from '../src/store.ts';
 import { clockTime } from '../src/summarizer.ts';
 import { captionTrack, paragraphs, videoId } from '../src/transcripts.ts';
 import { LONG, PNG, json3, tempDir } from './helpers.ts';
@@ -29,7 +30,7 @@ function article(content: string | null = null): number {
 test('the data directory is only for its owner, and the schema has a version', () => {
   assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
   assert.equal(fs.statSync(store.images).mode & 0o777, 0o700);
-  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 1);
+  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 2);
 });
 
 test('an article is downloaded, cleaned and saved with its images', () => {
@@ -108,4 +109,23 @@ test('images are checked to be pictures', () => {
   assert.equal(imageType(Buffer.from('....ftypavif....')), 'avif');
   assert.equal(imageType(Buffer.from('<svg onload=alert(1)>')), null);
   assert.equal(imageType(Buffer.from('<html>')), null);
+});
+
+test('a database of the first version is upgraded and keeps its items', (t) => {
+  const dir = tempDir(t as unknown as { after: (fn: () => void) => void });
+  fs.mkdirSync(path.join(dir, 'old'));
+  const db = new DatabaseSync(path.join(dir, 'old', 'feed.db'));
+  db.exec(MIGRATIONS[0]);
+  db.exec('PRAGMA user_version = 1');
+  db.exec("INSERT INTO sources (kind, site, title, url, fetch_url, added_at) VALUES ('feed', 'example.com', 'Old', 'https://example.com/', 'https://example.com/feed', 1)");
+  db.exec("INSERT INTO items (source_id, key, kind, state, title, url, added_at, content) VALUES (1, 'k', 'article', 'ready', 'Kept', 'https://example.com/k', 1, '<p>Text</p>')");
+  db.close();
+  const upgraded = new Store(path.join(dir, 'old'));
+  t.after(() => upgraded.close());
+  assert.equal(upgraded.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, MIGRATIONS.length);
+  assert.equal(upgraded.sources()[0].auto_save, 0);
+  const [item] = upgraded.items();
+  assert.deepEqual([item.title, item.reaction, item.save_state], ['Kept', null, null]);
+  assert.ok(upgraded.setReaction(item.id as number, 'like'));
+  assert.equal(upgraded.query<{ snapshot: string }>('SELECT snapshot FROM reactions')[0].snapshot, 'Text');
 });

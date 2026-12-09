@@ -1,6 +1,7 @@
 // Stand-ins for the tests: the web (a local HTTP server), Claude Code (a
 // script), and Feed itself, started in this process.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -131,24 +132,33 @@ export const gzip = (text: string | Buffer) => zlib.gzipSync(text);
 // what it answers, fail makes it fail as Claude Code does when not logged in,
 // slow makes it wait (and write its pid to pid). It writes its arguments to
 // args, what it was given to prompt, where it ran to cwd and its
-// CLAUDE_CONFIG_DIR to config.
+// CLAUDE_CONFIG_DIR to config. Asked with Haiku (a save's topic and tags),
+// it answers topic instead and writes topic-args and topic-prompt. Each call
+// adds its model to calls.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
 const dir = path.dirname(fs.realpathSync(process.argv[1]));
 const file = (name) => path.join(dir, name);
-fs.writeFileSync(file('args'), process.argv.slice(2).join('\\n') + '\\n');
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1];
+const topic = model === 'claude-haiku-5-5';
+fs.writeFileSync(file(topic ? 'topic-args' : 'args'), args.join('\\n') + '\\n');
 fs.writeFileSync(file('cwd'), process.cwd());
 fs.writeFileSync(file('config'), process.env.CLAUDE_CONFIG_DIR || '');
 const input = [];
 process.stdin.on('data', (c) => input.push(c));
 process.stdin.on('end', () => {
-  fs.writeFileSync(file('prompt'), Buffer.concat(input));
+  fs.writeFileSync(file(topic ? 'topic-prompt' : 'prompt'), Buffer.concat(input));
+  fs.appendFileSync(file('calls'), model + '\\n');
   if (fs.existsSync(file('fail'))) {
     console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' }));
     process.exit(1);
   }
-  const answer = () => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: fs.readFileSync(file('answer'), 'utf8') }));
+  const text = topic
+    ? (fs.existsSync(file('topic')) ? fs.readFileSync(file('topic'), 'utf8') : '{"topic": "AI", "tags": ["agents"]}')
+    : fs.readFileSync(file('answer'), 'utf8');
+  const answer = () => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: text }));
   if (fs.existsSync(file('slow'))) {
     fs.writeFileSync(file('pid'), String(process.pid));
     setTimeout(answer, 30000);
@@ -220,16 +230,21 @@ export class TestFeed {
   logs: string[] = [];
   dir: string;
   claude: string | null = null;
+  knowledgeRemote: string | null = null;
 
   constructor(dir: string) {
     this.dir = dir;
   }
 
-  async start(options: { claude?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string } = {}): Promise<this> {
+  async start(options: { claude?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string; knowledgeRemote?: string | null } = {}): Promise<this> {
     network.allowPrivate = true;
     if (options.claude !== undefined) this.claude = options.claude;
+    if (options.knowledgeRemote !== undefined) this.knowledgeRemote = options.knowledgeRemote;
     this.feed = await start(
-      { port: 0, dataDir: path.join(this.dir, 'data'), dev: options.dev ?? true, publicOrigin: options.publicOrigin ?? null, owner: options.owner ?? null, syncMinutes: 0 },
+      {
+        port: 0, dataDir: path.join(this.dir, 'data'), dev: options.dev ?? true, publicOrigin: options.publicOrigin ?? null,
+        owner: options.owner ?? null, syncMinutes: 0, knowledgeDir: path.join(this.dir, 'knowledge'), knowledgeRemote: this.knowledgeRemote,
+      },
       { findClaude: () => this.claude, log: (line) => this.logs.push(line), syncOnStart: false, appDir: options.appDir },
     );
     return this;
@@ -259,4 +274,97 @@ export class TestFeed {
     await this.feed.summarizer.idle();
     return this.api('GET', '/api/state');
   }
+
+  /** The state once the saves that can be made now are made, or have
+   * failed, with the summaries they wait for. */
+  async saved(): Promise<any> {
+    for (let i = 0; i < 10 && (this.feed.summarizer.running || this.feed.saver.running); i++) {
+      await this.feed.summarizer.idle();
+      await this.feed.saver.idle();
+    }
+    return this.api('GET', '/api/state');
+  }
+}
+
+// --- the knowledge repo: a bare repo on disk stands in for GitHub.
+
+// A clone of the real (private) knowledge repo next to this one, when there
+// is one (FEED_TEST_KNOWLEDGE names another place); tests that need it are
+// skipped without it, as in CI.
+export const KNOWLEDGE_CLONE = path.resolve(process.env.FEED_TEST_KNOWLEDGE || path.join(import.meta.dirname, '..', '..', 'knowledge'));
+export const HAS_KNOWLEDGE_CLONE = fs.existsSync(path.join(KNOWLEDGE_CLONE, 'scripts', 'index.mjs'));
+export const TOPICS = ['AI', 'Career', 'Data Privacy', 'Economics', 'Entrepreneurship', 'Finance', 'Health', 'IT Security', 'Other', 'Politics'];
+
+// Stands in for the knowledge repo's scripts/index.mjs without its clone:
+// lists the items in README.md.
+const INDEX_STAND_IN = `import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const lines = ['# Knowledge', ''];
+const topics = fs.readdirSync(root).filter((d) => !d.startsWith('.') && d !== 'scripts' && fs.statSync(path.join(root, d)).isDirectory()).sort();
+for (const topic of topics) {
+  lines.push('## ' + topic, '');
+  for (const f of fs.readdirSync(path.join(root, topic)).filter((f) => f.endsWith('.md')).sort()) lines.push('- ' + f.replace(/\\.md$/, ''));
+  lines.push('');
+}
+fs.writeFileSync(path.join(root, 'README.md'), lines.join('\\n'));
+console.log('README.md updated');
+`;
+
+/** Git with an identity of its own (GIT_CONFIG_GLOBAL), so commits work
+ * in CI and never use the machine's. Call once per test file. */
+export function isolateGit(dir: string): void {
+  const config = path.join(dir, 'gitconfig');
+  fs.writeFileSync(config, '[user]\n\tname = Feed Test\n\temail = feed-test@example.com\n[init]\n\tdefaultBranch = main\n');
+  process.env.GIT_CONFIG_GLOBAL = config;
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+}
+
+export function git(args: string[], cwd?: string): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+/** A bare repo seeded as the knowledge repo is: the topic folders, AGENTS.md,
+ * scripts/index.mjs (the real one when its clone is there) and README.md.
+ * Returns its path. */
+export function knowledgeRepo(dir: string): string {
+  const bare = path.join(dir, 'knowledge.git');
+  git(['init', '--quiet', '--bare', '-b', 'main', bare]);
+  const seed = path.join(dir, 'seed');
+  git(['clone', '--quiet', bare, seed]);
+  git(['checkout', '--quiet', '-B', 'main'], seed);
+  for (const topic of TOPICS) {
+    fs.mkdirSync(path.join(seed, topic));
+    fs.writeFileSync(path.join(seed, topic, '.gitkeep'), '');
+  }
+  fs.mkdirSync(path.join(seed, 'scripts'));
+  if (HAS_KNOWLEDGE_CLONE) {
+    fs.copyFileSync(path.join(KNOWLEDGE_CLONE, 'scripts', 'index.mjs'), path.join(seed, 'scripts', 'index.mjs'));
+    fs.copyFileSync(path.join(KNOWLEDGE_CLONE, 'AGENTS.md'), path.join(seed, 'AGENTS.md'));
+  } else {
+    fs.writeFileSync(path.join(seed, 'scripts', 'index.mjs'), INDEX_STAND_IN);
+    fs.writeFileSync(path.join(seed, 'AGENTS.md'), '# AGENTS.md\n');
+  }
+  git(['add', '-A'], seed);
+  git(['commit', '--quiet', '-m', 'Start knowledge'], seed);
+  execFileSync(process.execPath, ['scripts/index.mjs'], { cwd: seed, stdio: 'ignore' });
+  git(['add', '-A'], seed);
+  git(['commit', '--quiet', '-m', 'Index'], seed);
+  git(['push', '--quiet', '-u', 'origin', 'main'], seed);
+  return bare;
+}
+
+/** A file in the bare repo's main branch; null when it is not there. */
+export function knowledgeFile(bare: string, file: string): string | null {
+  try {
+    return execFileSync('git', ['--git-dir', bare, 'show', `main:${file}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return null;
+  }
+}
+
+/** The commits of the bare repo's main branch, newest first: "author: subject". */
+export function knowledgeLog(bare: string): string[] {
+  return git(['--git-dir', bare, 'log', '--format=%an: %s', 'main']).split('\n');
 }

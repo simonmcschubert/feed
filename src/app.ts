@@ -9,12 +9,15 @@ import { FetchError } from './fetch.ts';
 import { resolveSource } from './feeds.ts';
 import type { Guard } from './guard.ts';
 import { ValidationError, importData, templateFields } from './importer.ts';
-import { KEEP_READ_DAYS, READER_STYLES, type Store } from './store.ts';
+import { oneLine } from './knowledge.ts';
+import type { Saver } from './saver.ts';
+import { KEEP_READ_DAYS, READER_STYLES, REACTIONS, type Reaction, type Store } from './store.ts';
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
 
 export const APP_DIR = path.resolve(import.meta.dirname, '..', 'app');
 const MAX_BODY = 20 * 1024 * 1024;
+export const MAX_NOTE = 500; // characters of the note written when saving
 const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 
 // The page loads nothing from outside this server: articles are read from
@@ -41,6 +44,7 @@ export interface Deps {
   store: Store;
   syncer: Syncer;
   summarizer: Summarizer;
+  saver: Saver;
   guard: () => Guard;
   syncMinutes: number;
   appDir?: string;
@@ -63,7 +67,7 @@ async function readJson(c: Context): Promise<Record<string, unknown>> {
 const isId = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value);
 
 export function createApp(deps: Deps): Hono {
-  const { store, syncer, summarizer } = deps;
+  const { store, syncer, summarizer, saver } = deps;
   const appDir = deps.appDir ?? APP_DIR;
   // The page as it was when the server started: a `git pull` changes the
   // files, not this server's code, and a page newer than its server may
@@ -130,7 +134,7 @@ export function createApp(deps: Deps): Hono {
   app.get('/api/state', (c) => {
     const preset = store.defaultTemplate();
     return c.json({
-      sources: store.sources().map(({ id, kind, platform, site, title, url, synced_at, error }) => ({ id, kind, platform, site, title, url, synced_at, error })),
+      sources: store.sources().map(({ id, kind, platform, site, title, url, synced_at, error, auto_save }) => ({ id, kind, platform, site, title, url, synced_at, error, auto_save: auto_save === 1 })),
       items: store.items(),
       dataDir: store.dir,
       keepReadDays: KEEP_READ_DAYS,
@@ -146,6 +150,7 @@ export function createApp(deps: Deps): Hono {
         waiting: store.waitingSummaries(),
         model: SUMMARY_MODEL,
       },
+      saves: saver.snapshot(),
     });
   });
 
@@ -242,6 +247,48 @@ export function createApp(deps: Deps): Hono {
       return c.json({ error: 'This video has no transcript to summarize' }, 404);
     }
     summarizer.wake();
+    return c.json({ ok: true });
+  });
+
+  // --- reactions and saving to knowledge
+
+  // {reaction: "like", "dislike" or null (neither)}.
+  app.post('/api/items/:id{[0-9]+}/reaction', async (c) => {
+    const { reaction } = await readJson(c);
+    if (reaction !== null && !(REACTIONS as readonly unknown[]).includes(reaction)) {
+      throw new ValidationError('Expected {reaction: "like", "dislike" or null}');
+    }
+    if (!store.setReaction(Number(c.req.param('id')), reaction as Reaction | null)) return c.json({ error: 'No such item' }, 404);
+    return c.json({ ok: true });
+  });
+
+  // Save, with {note} or without: saves the item to the knowledge repo once
+  // it has a summary, and gives it 👍. Again once saved, nothing changes.
+  app.post('/api/items/:id{[0-9]+}/save', async (c) => {
+    const { note } = await readJson(c);
+    if (note !== undefined && note !== null && (typeof note !== 'string' || note.length > MAX_NOTE)) {
+      throw new ValidationError(`The note is text, up to ${MAX_NOTE} characters`);
+    }
+    if (summarizer.find() === null) return c.json({ error: 'Saving needs Claude Code, which Feed did not find' }, 409);
+    const id = Number(c.req.param('id'));
+    const state = store.askSave(id, typeof note === 'string' ? oneLine(note) || null : null);
+    if (state === null) return c.json({ error: 'No such item' }, 404);
+    if (state === 'waiting') {
+      // A video without a summary gets one, also after its summary failed.
+      const item = store.item(id);
+      if (item?.kind === 'video' && item.transcript && !item.summary && item.summary_state !== 'waiting' && store.askSummary(id, null)) {
+        summarizer.wake();
+      }
+      saver.wake();
+    }
+    return c.json({ ok: true, state });
+  });
+
+  // {on: true or false}: the source's new items are saved by themselves.
+  app.post('/api/sources/:id{[0-9]+}/auto-save', async (c) => {
+    const { on } = await readJson(c);
+    if (typeof on !== 'boolean') throw new ValidationError('Expected {on: true or false}');
+    if (!store.setAutoSave(Number(c.req.param('id')), on)) return c.json({ error: 'No such source' }, 404);
     return c.json({ ok: true });
   });
 
