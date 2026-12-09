@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test';
 import { APP_DIR, shareMayAdd } from '../src/app.ts';
 import { network } from '../src/fetch.ts';
 import { ValidationError } from '../src/importer.ts';
-import { linkKey, parseLink, sharedUrl, watchPageInfo } from '../src/links.ts';
+import { canonicalUrl, linkKey, parseLink, sharedUrl, watchPageInfo } from '../src/links.ts';
 import { clock } from '../src/store.ts';
 import { ARTICLE_SYSTEM, SUMMARY_MODEL } from '../src/summarizer.ts';
 import { youtube } from '../src/transcripts.ts';
@@ -49,11 +49,17 @@ describe('addresses', () => {
     }
     assert.equal(linkKey('https://example.com/post?b=1&tag=b&a=2&tag=a'), 'example.com/post?a=2&b=1&tag=b&tag=a');
     assert.equal(parseLink('https://letter.substack.com/p/post?r=2bjtip&s=w&utm_medium=ios').key, 'letter.substack.com/p/post');
-    assert.equal(linkKey('https://www.letter.com/p/post?r=2bjtip&showWelcome=true', 'substack'), 'letter.com/p/post');
-    // Only on a Substack post; si only YouTube's (videos match by their id).
-    assert.equal(linkKey('https://letter.com/edition?s=1&r=2', 'substack'), 'letter.com/edition?r=2&s=1');
-    assert.equal(linkKey('https://letter.substack.com/archive?s=new'), 'letter.substack.com/archive?s=new');
+    assert.equal(linkKey('https://www.letter.com/p/post?r=2bjtip&s=w'), 'letter.com/p/post?r=2bjtip&s=w', 'elsewhere, the canonical address decides');
+    // si is only YouTube's (videos match by their id).
     assert.notEqual(linkKey('https://example.com/lookup?si=1'), linkKey('https://example.com/lookup?si=2'));
+    // A page's canonical address counts when it is the same page: same host and path.
+    const head = (href: string) => ({ title: '', meta: {}, links: [{ rel: 'canonical', href }] });
+    assert.equal(canonicalUrl(head('https://letter.com/p/post'), 'https://www.letter.com/p/post/?r=2bjtip&s=w'), 'https://letter.com/p/post');
+    assert.equal(canonicalUrl(head('/p/post?id=2#x'), 'https://letter.com/p/post?id=2&ref=x'), 'https://letter.com/p/post?id=2');
+    for (const [href, page] of [['https://letter.com/', 'https://letter.com/p/post'], ['https://other.com/p/post', 'https://letter.com/p/post'],
+      ['javascript:alert(1)', 'https://letter.com/p/post'], ['http://[bad', 'https://letter.com/p/post']]) {
+      assert.equal(canonicalUrl(head(href), page), null, href);
+    }
     for (const refused of ['', '   ', 'ftp://example.com/file', 'javascript:alert(1)', 'mailto:someone@example.com', 'file:///etc/passwd',
       'data:text/html,<p>hi</p>', 'https://', 'not a link at all', `https://example.com/${'a'.repeat(5000)}`]) {
       assert.throws(() => parseLink(refused), ValidationError, refused);
@@ -267,32 +273,54 @@ describe('adding links', () => {
     assert.equal(calls().length, 2, 'one summary each');
   });
 
-  test("a post of a Substack followed here, shared with Substack's share parameters: the item there, not fetched", async () => {
+  test("a Substack post on its own domain, shared with Substack's share parameters: its canonical address finds it", async () => {
     substack();
     await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
     const [post] = await feed.items();
     assert.equal(post.url, `${web.url}/p/five`);
-    const requests = web.requests.length;
-    assert.deepEqual([(await add(`${web.url}/p/five?r=2bjtip&s=w&utm_medium=ios`)).id, web.requests.length], [post.id, requests]);
+    const page = SUBSTACK.replace('<head>', `<head><link rel="canonical" href="${web.url}/p/five">`);
+    web.pages.set('/p/five?r=2bjtip&s=w&utm_medium=ios', [200, 'text/html', page]);
+    assert.equal((await add(`${web.url}/p/five?r=2bjtip&s=w&utm_medium=ios`)).id, post.id);
+    // One added by hand is kept at its canonical address, and found again from another share.
+    web.pages.set('/p/other?r=1', [200, 'text/html', page.replace('/p/five', '/p/other')]);
+    web.pages.set('/p/other?r=2', [200, 'text/html', page.replace('/p/five', '/p/other')]);
+    const first = await add(`${web.url}/p/other?r=1`);
+    assert.equal((await item(first.id)).url, `${web.url}/p/other`);
+    assert.deepEqual(await add(`${web.url}/p/other?r=2`), { id: first.id, existing: true, kind: 'article', title: 'A Substack post' });
   });
 
   test('a feed taken for a Substack because it mentions one: its editions that differ in s stay apart', async () => {
     substack(); // its page mentions substackcdn.com, so it is followed as a Substack
-    web.pages.set('/blog/feed', [200, 'application/xml', rss([['Edition 1', 'x', 'Fri, 13 Nov 2026 10:00:00 GMT', LONG]]).replace(/\{web\}\/p\/x/g, '{web}/edition?s=1')]);
+    const feedXml = rss([['Edition 1', 'x', 'Fri, 13 Nov 2026 10:00:00 GMT', LONG], ['Post 1', 'y', 'Thu, 12 Nov 2026 10:00:00 GMT', LONG]])
+      .replace(/\{web\}\/p\/x/g, '{web}/edition?s=1').replace(/\{web\}\/p\/y/g, '{web}/p/edition?s=1');
+    web.pages.set('/blog/feed', [200, 'application/xml', feedXml]);
     await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
-    const [edition] = await feed.items();
-    assert.equal(edition.url, `${web.url}/edition?s=1`);
-    web.pages.set('/edition?s=2', [200, 'text/html', ARTICLE]);
-    const second = await add(`${web.url}/edition?s=2`);
-    assert.deepEqual([second.existing, second.id === edition.id], [false, false]);
+    assert.equal((await feed.api('GET', '/api/state')).sources[0].platform, 'substack');
+    const followed = (await feed.items()).map((i: { url: string }) => i.url).sort();
+    assert.deepEqual(followed, [`${web.url}/edition?s=1`, `${web.url}/p/edition?s=1`]);
+    for (const address of ['/edition?s=2', '/p/edition?s=2']) {
+      web.pages.set(address, [200, 'text/html', ARTICLE]);
+      const added = await add(`${web.url}${address}`);
+      assert.equal(added.existing, false, address);
+    }
+    assert.equal((await feed.items()).length, 4);
   });
 
-  test('an article being saved, added again: Save makes its summary, no second one is asked for', async () => {
+  test('an article being saved, added again: its ask waits for the summary Save makes, and runs when Save fails first', async () => {
     substack();
     await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
-    const [post] = await feed.items();
-    feed.feed.store.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'saving', 0, ?)", [post.id, clock.now()]);
-    assert.deepEqual([(await add(post.url)).id, feed.feed.store.query('SELECT item_id FROM article_asks')], [post.id, []]);
+    const [post, other] = await feed.items();
+    const store = feed.feed.store;
+    for (const id of [post.id, other.id]) store.run("INSERT INTO saves (item_id, state, auto, asked_at) VALUES (?, 'saving', 0, ?)", [id, clock.now()]);
+    assert.equal((await add(post.url)).id, post.id);
+    assert.equal((await add(other.url)).id, other.id);
+    assert.deepEqual([store.nextSummary(), store.waitingSummaries()], [null, 0], 'Save makes them');
+    store.articleSummarySaved(post.id, 'Made by Save.', store.defaultTemplate()!.name);
+    assert.deepEqual(store.query('SELECT item_id FROM article_asks ORDER BY item_id').map((r) => r.item_id), [other.id], 'answered');
+    store.saveFailed(other.id, 'Claude failed', true); // before it had a summary; the saver then wakes the summarizer
+    feed.feed.summarizer.wake();
+    await feed.summarized();
+    assert.deepEqual([(await item(other.id)).summary, (await item(post.id)).summary], ['A summary, from [0:12] on.', 'Made by Save.']);
   });
 
   test('two pages that differ in a parameter some sites use for content are two items, also when they mention Substack', async () => {

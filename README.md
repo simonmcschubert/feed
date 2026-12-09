@@ -203,8 +203,11 @@ A link already in Feed, from a source or added before, is not added again:
 Feed selects the item that has it. Two YouTube links are the same when they
 name the same video; two article links when they match without `www.`, the
 part after `#` and tracking parameters (`utm_…`, `fbclid` and the like;
-also Substack's share parameters `r` and `s` on Substack posts, `/p/…` on
-`*.substack.com` or of a Substack followed in Feed).
+on `*.substack.com` also Substack's share parameters `r` and `s`). An article
+is kept at the address its page gives for itself (its canonical link) when
+that is the same page without some parameters, and a link whose page gives
+the address of an item already in Feed selects that item: so a post of a
+Substack on its own domain, shared with `?r=…`, is found too.
 Nothing is added for a page that cannot be reached, is not a web page, has
 no article text, or is on a local or private address.
 

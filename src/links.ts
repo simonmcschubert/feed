@@ -29,10 +29,9 @@ export interface Added {
 
 // Parameters that say where a link was shared from, not what it shows. Names
 // that some sites use for content (ref, source, si, r, s) stay, but Substack's
-// r and s on its posts.
+// r and s on *.substack.com; elsewhere a page's canonical address drops them.
 const TRACKING = /^(utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|_hsenc|_hsmi|_bhlid|ref_src|ref_url|triedredirect)$/i;
 const SUBSTACK_TRACKING = /^(r|s|showwelcome)$/i;
-const SUBSTACK_POST = /^\/p\/[^/]+\/?$/;
 // Schemes that are no web address, typed without //.
 const NOT_WEB = /^(mailto|javascript|data|file|tel|sms|about|blob|vbscript):/i;
 
@@ -60,19 +59,39 @@ export function parseLink(input: string): Link {
 }
 
 /** An article's address as links are compared: without scheme, www.,
- * trailing slash, #fragment and tracking parameters, the rest sorted by name,
- * repeated ones in their order. Substack's share parameters are tracking on
- * a Substack post (/p/<slug>): one on *.substack.com, or with `platform`
- * substack (the source it was followed in). */
-export function linkKey(address: string, platform: string | null = null): string {
+ * trailing slash, #fragment and tracking parameters (on *.substack.com also
+ * Substack's share parameters), the rest sorted by name, repeated ones in
+ * their order. */
+export function linkKey(address: string): string {
   const url = new URL(address);
   const host = url.hostname.toLowerCase().replace(/^www\./, '');
-  const substack = (platform === 'substack' || host.endsWith('.substack.com')) && SUBSTACK_POST.test(url.pathname);
+  const substack = host.endsWith('.substack.com');
   const params = [...url.searchParams].filter(([name]) => !TRACKING.test(name) && !(substack && SUBSTACK_TRACKING.test(name)))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)); // stable: repeated names keep their order
   const query = new URLSearchParams(params).toString();
   const path = url.pathname.replace(/\/+$/, '');
   return `${host}${url.port ? `:${url.port}` : ''}${path}${query ? `?${query}` : ''}`;
+}
+
+const bareHost = (url: URL) => url.hostname.toLowerCase().replace(/^www\./, '');
+const barePath = (url: URL) => url.pathname.replace(/\/+$/, '');
+
+/** The address a page gives for itself (<link rel="canonical">) when it is
+ * the same page with other parameters: the same host and path, http(s).
+ * A Substack on its own domain drops its share parameters there. null
+ * otherwise. */
+export function canonicalUrl(head: HeadInfo, address: string): string | null {
+  const link = head.links.find((l) => (l.rel ?? '').toLowerCase().split(/\s+/).includes('canonical') && l.href);
+  if (!link) return null;
+  try {
+    const page = new URL(address);
+    const url = new URL(link.href, page);
+    url.hash = '';
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return bareHost(url) === bareHost(page) && barePath(url) === barePath(page) ? url.href : null;
+  } catch {
+    return null;
+  }
 }
 
 const URL_IN_TEXT = /https?:\/\/[^\s<>"'`]+/gi;
@@ -113,16 +132,14 @@ function webAddress(value: string): string | null {
 }
 
 /** The item already in Feed, in any source, with the same address: the
- * very address first, else one that is the same under the rules of the
- * item's platform (that of the source it was followed in; Substack's share
- * parameters are tracking there). */
+ * very address first, else one that is the same without tracking parameters. */
 export function existingItem(store: Store, link: Link): number | null {
   if (link.video) return store.itemsAt('video', link.video).find((item) => videoId(item.url) === link.video)?.id ?? null;
   const host = new URL(link.url).hostname.toLowerCase().replace(/^www\./, '');
   const items = store.itemsAt('article', host);
-  const same = (item: { url: string; platform: string | null }) => {
+  const same = (item: { url: string }) => {
     try {
-      return linkKey(item.url, item.platform) === linkKey(link.url, item.platform);
+      return linkKey(item.url) === link.key;
     } catch {
       return false;
     }
@@ -261,15 +278,14 @@ export class Links {
    * stay). A video waiting only because summaries are on is asked for; one
    * without captions is asked for when they come, and they are fetched
    * again now. An article still downloading gets its summary once ready;
-   * one being saved gets the summary Save makes. */
+   * while Save makes one, the ask waits for that. */
   private async existing(id: number): Promise<Added> {
     const item = this.store.item(id);
     if (item && !item.summary) {
       if (item.kind === 'video') {
         this.store.askSummaryUnlessAsked(id);
         if (!item.transcript) await this.fetchTranscript(id, item.url as string);
-      } else if (item.summary_state !== 'waiting' && item.save_state !== 'waiting' && item.save_state !== 'saving') {
-        // Save makes the summary of an article it is saving.
+      } else if (item.summary_state !== 'waiting') {
         this.store.askArticleSummary(id, null);
       }
       this.summarizer.wake();
@@ -315,11 +331,18 @@ export class Links {
     if (type && !PAGE_TYPES.has(type)) throw new FetchError(`Not a web page (${type}): ${page.url}`);
     const html = decodeHtml(page.body, page.contentType);
     const head = headInfo(html);
+    // Kept at the address the page gives for itself, without what it drops.
+    const canonical = canonicalUrl(head, page.url);
+    const address = canonical ? parseLink(canonical) : final;
+    if (canonical) {
+      const same = existingItem(this.store, address);
+      if (same !== null) return this.existing(same);
+    }
     // Its summary is asked for with it; made once it is cleaned up, here or,
     // after a restart, by the next sync.
     const id = this.store.addLink({
-      key: final.key, kind: 'article', title: pageTitle(head) || page.url, url: page.url, published: articleDate(head, html),
-      source_name: cleanText(head.meta['og:site_name']) || siteOf(page.url), site: siteOf(page.url), platform: platformOf(html), raw: html,
+      key: address.key, kind: 'article', title: pageTitle(head) || address.url, url: address.url, published: articleDate(head, html),
+      source_name: cleanText(head.meta['og:site_name']) || siteOf(address.url), site: siteOf(address.url), platform: platformOf(html), raw: html,
     });
     // Cleaned up and saved with its images, as a sync does it.
     const [pending] = this.store.pending(id);

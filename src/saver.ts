@@ -169,6 +169,7 @@ export class Saver {
         const message = known ? error.message : `${(error as Error)?.message ?? error}`;
         if (!known) this.log(`save of item ${id}: ${(error as Error)?.stack ?? error}`);
         this.store.saveFailed(id, message, known && error.final);
+        this.summarizer.wake(); // a summary asked for while it was saved runs now
         this.failedAt.set(id, this.syncs);
         this.error = message;
         this.log(`save of item ${id} failed: ${message}`);
@@ -215,7 +216,7 @@ export class Saver {
       summary = await this.claude(claude, claudeArgs(SUMMARY_MODEL, ARTICLE_SYSTEM),
         articlePrompt({ title: job.title, source: job.source, published: job.published, text }, preset));
       template = preset.name;
-      this.store.articleSummaryMade(job.id, summary, template);
+      this.store.articleSummarySaved(job.id, summary, template);
     }
 
     const dir = await this.clone();

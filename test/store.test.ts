@@ -189,9 +189,23 @@ test('a link added again: an article still downloading, a video in the automatic
   const again = store.nextSummary()!;
   assert.equal(again.asked_at, null);
   assert.ok(store.askSummaryUnlessAsked(other));
-  store.summaryMade(other, null, 'Automatic.', 'Briefing');
+  store.summaryMade(other, null, 'Automatic.', store.defaultTemplate()!.name);
   store.setSummaries(false);
   assert.deepEqual([store.item(other)!.summary_state, store.nextSummary()], ['ready', null]);
+  // Not when the default template changed meanwhile: the ask is for the new one.
+  const third = store.addEntries(sourceId, [{ key: 'x', title: 'X', url: 'https://www.youtube.com/watch?v=ccccccccccc', published: null, kind: 'video', content: null }]);
+  assert.equal(third, 1);
+  const late = store.items().find((i) => i.title === 'X')!.id as number;
+  store.transcriptFetched(late, transcript);
+  store.setSummaries(true);
+  const started = store.nextSummary()!;
+  const used = store.defaultTemplate()!.name;
+  assert.deepEqual([started.id, started.asked_at], [late, null]);
+  const next = store.templates().find((t) => t.name !== used)!;
+  store.setDefaultTemplate(next.id);
+  assert.ok(store.askSummaryUnlessAsked(late));
+  store.summaryMade(late, null, 'With the old default.', used);
+  assert.equal(store.nextSummary()?.id, late, 'made again with the new default');
   // A caption failure that ends after the transcript came changes nothing.
   store.transcriptFailed(id, 'No captions (yet)');
   const row = store.query<{ transcript: string | null; transcript_error: string | null }>('SELECT transcript, transcript_error FROM videos WHERE item_id = ?', [id])[0];

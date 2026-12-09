@@ -681,7 +681,8 @@ export class Store {
     const articles = this.query<AskedArticle>(
       'SELECT i.id, i.title, i.published, COALESCE(i.source_name, s.title) AS source, i.content, k.asked_at, k.template_id' +
         ' FROM article_asks k JOIN items i ON i.id = k.item_id JOIN sources s ON s.id = i.source_id' +
-        " WHERE i.state = 'ready' AND i.content IS NOT NULL AND k.tries < ? ORDER BY k.asked_at DESC, i.id DESC LIMIT 1",
+        " WHERE i.state = 'ready' AND i.content IS NOT NULL AND k.tries < ? AND i.id NOT IN (SELECT item_id FROM saves WHERE state = 'saving')" +
+        ' ORDER BY k.asked_at DESC, i.id DESC LIMIT 1',
       [MAX_ATTEMPTS],
     );
     const [video] = videos;
@@ -692,7 +693,8 @@ export class Store {
 
   waitingSummaries(): number {
     const videos = `SELECT COUNT(*) AS n FROM items i JOIN videos v ON v.item_id = i.id WHERE i.state = 'video' AND ${Store.WAITING}`;
-    const articles = "SELECT COUNT(*) AS n FROM article_asks k JOIN items i ON i.id = k.item_id WHERE i.state = 'ready' AND k.tries < ?";
+    const articles = "SELECT COUNT(*) AS n FROM article_asks k JOIN items i ON i.id = k.item_id WHERE i.state = 'ready' AND k.tries < ?" +
+      " AND i.id NOT IN (SELECT item_id FROM saves WHERE state = 'saving')";
     return Number(this.query<{ n: number }>(videos, this.waiting())[0].n) + Number(this.query<{ n: number }>(articles, [MAX_ATTEMPTS])[0].n);
   }
 
@@ -720,14 +722,16 @@ export class Store {
 
   /** Saves a summary made for an ask from the reader at `askedAt` (or by
    * itself, null). An ask that came while it was made stays, but one for the
-   * default template while one was made by itself (with that template). */
+   * default template while one was made by itself with the template that is
+   * still the default. */
   summaryMade(id: number, askedAt: number | null, summary: string, templateName: string): void {
-    const answered = '(asked_at IS :asked OR (:asked IS NULL AND template_id IS NULL))';
+    const isDefault = this.defaultTemplate()?.name === templateName ? 1 : 0;
+    const answered = '(asked_at IS :asked OR (:asked IS NULL AND template_id IS NULL AND :isDefault))';
     this.run(
       'UPDATE videos SET summary = :summary, summary_template = :template, summary_error = NULL, tries = 0,' +
         ` template_id = CASE WHEN ${answered} THEN NULL ELSE template_id END,` +
         ` asked_at = CASE WHEN ${answered} THEN NULL ELSE asked_at END WHERE item_id = :id`,
-      { summary, template: templateName, asked: askedAt, id },
+      { summary, template: templateName, asked: askedAt, isDefault, id },
     );
   }
 
@@ -916,17 +920,24 @@ export class Store {
     this.run('DELETE FROM article_asks WHERE item_id = ? AND tries >= ?', [id, MAX_ATTEMPTS]);
   }
 
+  /** Keeps the summary Save made for an article: an ask for the default
+   * template that came while Save made it is answered, when Save used the
+   * template that is still the default. (An ask waits while its article is
+   * being saved, and runs when the save fails before it has a summary.) */
+  articleSummarySaved(id: number, summary: string, template: string): void {
+    this.transaction(() => {
+      this.articleSummaryMade(id, summary, template);
+      if (this.defaultTemplate()?.name === template) this.run('DELETE FROM article_asks WHERE item_id = ? AND template_id IS NULL', [id]);
+    });
+  }
+
+
   // --- links added by hand (links.ts), in the built-in source Added
 
-  /** The items shown of a kind whose address contains `part` (any case),
-   * with the platform of the source they were followed in (none for links
-   * added by hand): links.ts picks those with the same address. */
-  itemsAt(kind: string, part: string): { id: number; url: string; platform: string | null }[] {
-    return this.query(
-      `SELECT i.id, i.url, CASE WHEN s.kind = '${ADDED}' THEN NULL ELSE s.platform END AS platform FROM items i JOIN sources s ON s.id = i.source_id` +
-        " WHERE i.kind = ? AND i.state != 'seen' AND instr(lower(i.url), ?) > 0 ORDER BY i.id",
-      [kind, part.toLowerCase()],
-    );
+  /** The items shown of a kind whose address contains `part` (any case):
+   * links.ts picks those with the same address. */
+  itemsAt(kind: string, part: string): { id: number; url: string }[] {
+    return this.query("SELECT id, url FROM items WHERE kind = ? AND state != 'seen' AND instr(lower(url), ?) > 0 ORDER BY id", [kind, part.toLowerCase()]);
   }
 
   /** Adds a link to Added, a video waiting for its transcript or an
