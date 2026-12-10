@@ -310,6 +310,35 @@ describe('saving an episode', () => {
     assert.ok(text.endsWith('[0:00] Welcome to the show. Today: podcasts. That is all.\n'), text);
   });
 
+  test('one whose transcription failed for good is transcribed again when Save is pressed', async (t) => {
+    const dir = tempDir(t as never);
+    isolateGit(dir);
+    const bare = knowledgeRepo(dir);
+    const web = await new Web().listen();
+    const bin = path.join(dir, 'bin');
+    const feed = await new TestFeed(dir).start({ claude: fakeClaude(bin), uv: fakeUv(bin), knowledgeRemote: bare });
+    t.after(async () => {
+      await feed.stop();
+      await web.close();
+    });
+    web.pages.set('/podcast.xml', [200, 'application/rss+xml', podcastRss([EPISODES[2]])]);
+    web.pages.set('/audio/two.mp3', [200, 'audio/mpeg', 'audio of two']);
+    fs.writeFileSync(path.join(bin, 'uv-fail'), '');
+    await feed.api('POST', '/api/sources', { url: `${web.url}/podcast.xml` });
+    await feed.summarized();
+    for (let i = 0; i < MAX_ATTEMPTS - 1; i++) {
+      await feed.api('POST', '/api/sync');
+      await feed.summarized();
+    }
+    const [{ id }] = feed.feed.store.query<{ id: number }>("SELECT id FROM items WHERE title = 'Two'");
+    assert.equal((await feed.api('GET', `/api/items/${id}`)).summary_state, 'failed');
+    fs.unlinkSync(path.join(bin, 'uv-fail')); // the cause is gone
+    await feed.api('POST', `/api/items/${id}/save`, {});
+    await feed.saved();
+    const saved = await feed.api('GET', `/api/items/${id}`);
+    assert.deepEqual([saved.summary_state, saved.save_state], ['ready', 'saved'], saved.save_error);
+  });
+
   test('one in Following, saved and marked read while it waits for Whisper, goes first and is saved', async (t) => {
     const dir = tempDir(t as never);
     isolateGit(dir);

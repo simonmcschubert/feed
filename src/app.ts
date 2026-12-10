@@ -377,11 +377,14 @@ export function createApp(deps: Deps): Hono {
     if (state === null) return c.json({ error: 'No such item' }, 404);
     if (state === 'waiting') {
       // A video or an episode without a summary gets one, also after its
-      // summary failed; an episode without a transcript gets one first.
+      // summary failed; an episode without a transcript gets one first,
+      // also after its transcription failed.
       const item = store.item(id);
       const media = item?.kind === 'video' || item?.kind === 'podcast';
       if (media && item.transcript && !item.summary && item.summary_state !== 'waiting' && store.askSummary(id, null)) {
         summarizer.wake();
+      } else if (item?.kind === 'podcast' && !item.transcript && item.summary_state === 'failed' && store.askTranscript(id, null)) {
+        transcriber.wake();
       }
       saver.wake();
     }
