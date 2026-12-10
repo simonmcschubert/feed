@@ -106,6 +106,10 @@ test('a deploy that fails leaves Feed running, with its error and output', async
   assert.equal(after.updating, false);
   assert.equal(after.error, 'The update failed: npm error network request failed');
   assert.match(after.output, /npm error code ENOTFOUND/);
+  // Settings checks again each time it opens: the failure stays, as Feed still runs the old version.
+  const checked = await f.api('POST', '/api/update/check');
+  assert.equal(checked.behind, 1);
+  assert.equal(checked.error, 'The update failed: npm error network request failed');
   // Pressed again, it runs again.
   deployScript(0);
   git(checkout, 'reset', '-q', '--hard', 'HEAD~1');

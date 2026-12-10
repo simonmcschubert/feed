@@ -52,7 +52,8 @@ export class Updater {
   changes: { short: string; subject: string }[] = [];
   blocked = ''; // why an update cannot run now
   updating = false;
-  error = ''; // of the last check or update
+  checkError = ''; // of the last check
+  updateError = ''; // of the last update; a check after it keeps it
   output = ''; // the end of a failed update's output
   private processes = new Processes();
   private checked: Promise<void> | null = null;
@@ -82,8 +83,8 @@ export class Updater {
   }
 
   snapshot() {
-    const { enabled, running, checking, checkedAt, behind, changes, blocked, updating, error, output } = this;
-    return { enabled, running, checking, checkedAt, behind, changes, blocked, updating, error, output };
+    const { enabled, running, checking, checkedAt, behind, changes, blocked, updating, output } = this;
+    return { enabled, running, checking, checkedAt, behind, changes, blocked, updating, error: this.checkError || this.updateError, output };
   }
 
   /** Fetches main and counts the commits this server does not run. One at
@@ -120,9 +121,9 @@ export class Updater {
       this.blocked = changed.out.trim() ? 'The checkout on the server has local changes; update it by hand'
         : ahead.code !== 0 ? 'The checkout on the server has commits that are not on main; update it by hand' : '';
       this.checkedAt = now();
-      this.error = '';
+      this.checkError = '';
     } catch (error) {
-      this.error = `The check failed: ${(error as Error).message}`;
+      this.checkError = `The check failed: ${(error as Error).message}`;
       throw error;
     } finally {
       this.checking = false;
@@ -139,17 +140,17 @@ export class Updater {
     try {
       await this.check();
     } catch {
-      return this.error;
+      return this.checkError;
     }
     if (this.updating) return null; // started while it checked
     if (!this.behind) return 'Feed is up to date';
     if (this.blocked) return this.blocked;
     this.updating = true;
-    this.error = '';
+    this.updateError = '';
     this.output = '';
     this.log(`update: ${this.running!.short} → ${this.changes[0]?.short ?? 'main'} (${this.behind} new), running ${this.deploy}`);
     const done = (error: string, output = '') => {
-      this.error = error;
+      this.updateError = error;
       this.output = output.slice(-KEEP_OUTPUT);
       this.updating = false;
       this.log(`update: ${error}${output ? `\n${this.output}` : ''}`);
