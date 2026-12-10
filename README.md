@@ -141,8 +141,10 @@ Items, read marks, transcripts and summaries stay behind.
 From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
 
 The import is a one-time move, done on 09.12.2026. omarchy-feed is
-archived; removing it with `~/.local/share/omarchy-feed/setup --remove`
-keeps its database, so the import still works afterwards.
+archived. Removing it with `~/.local/share/omarchy-feed/setup --remove`
+keeps its database, so the import still works afterwards, but it also
+deletes Feed's launcher entry, because both apps name theirs **Feed**.
+Run `laptop/install` again after it.
 
 ## Use
 
