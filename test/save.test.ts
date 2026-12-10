@@ -226,8 +226,7 @@ describe('saving to knowledge', () => {
       await feed.saved();
       const saved = await item(video.id);
       assert.deepEqual([saved.summary, saved.summary_template, saved.save_state], ['A summary, from [0:12] on.', 'Briefing', 'saved']);
-      assert.deepEqual(calls(), [SUMMARY_MODEL, TOPIC_MODEL], 'summarized by the summarizer, though summaries are off');
-      assert.equal((await feed.api('GET', '/api/state')).summaries.on, false);
+      assert.deepEqual(calls(), [SUMMARY_MODEL, TOPIC_MODEL], 'summarized once, by the summarizer');
       const text = knowledgeFile(bare, `AI/${today()} A video with captions.md`)!;
       assert.ok(text.includes('title: "A video with captions"\nkind: video\nsource: "Some Channel"\nurl: "https://www.youtube.com/watch?v=abcdefghijk"\npublished: 2026-11-13\n'));
       assert.ok(text.includes('\nauto: false\ntemplate: Briefing\norigin: feed\n---\n'), 'no note: left out');

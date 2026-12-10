@@ -296,6 +296,10 @@ main {
   color: var(--red);
 }
 
+.item .kind.podcast {
+  color: var(--green);
+}
+
 .item .title {
   flex: 1;
   min-width: 0;
@@ -1170,16 +1174,29 @@ button.primary:hover:not(:disabled) {
   accent-color: var(--accent);
 }
 
-.templates label {
+.templates .grow {
   display: flex;
   align-items: baseline;
   gap: 12px;
   min-width: 0;
-  cursor: pointer;
 }
 
 .templates .name {
   flex: none;
+}
+
+.templates .name .flag {
+  margin-left: 8px;
+  color: var(--green);
+}
+
+/* Settings > Summaries: the template new summaries follow. */
+.default-template {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+  margin: 16px 0;
 }
 
 .templates .meta {
@@ -1389,4 +1406,26 @@ textarea {
   font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* A podcast episode in the reader: its player and its show notes. */
+.reader audio.player {
+  display: block;
+  width: 100%;
+  margin: 24px 0 0;
+}
+
+.reader .show-notes {
+  margin: 16px 0 0;
+  color: var(--fg-muted);
+  font-size: 0.85em;
+}
+
+.reader .show-notes summary {
+  cursor: pointer;
+}
+
+.reader .show-notes p {
+  margin: 8px 0 0;
+  white-space: pre-line;
 }

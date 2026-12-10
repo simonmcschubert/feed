@@ -1,5 +1,5 @@
-// Starts Feed: the store, the summarizer, the syncs on a timer and the HTTP
-// server on 127.0.0.1.
+// Starts Feed: the store, the transcriber, the summarizer, the syncs on a
+// timer and the HTTP server on 127.0.0.1.
 
 import type { AddressInfo } from 'node:net';
 import { serve, type ServerType } from '@hono/node-server';
@@ -13,6 +13,7 @@ import { Store } from './store.ts';
 import { Summarizer, findClaude } from './summarizer.ts';
 import { Syncer } from './sync.ts';
 import { Updater } from './updater.ts';
+import { Transcriber, findUv } from './transcriber.ts';
 
 export interface Feed {
   port: number;
@@ -20,6 +21,7 @@ export interface Feed {
   store: Store;
   syncer: Syncer;
   summarizer: Summarizer;
+  transcriber: Transcriber;
   saver: Saver;
   discover: Discover;
   updater: Updater;
@@ -28,6 +30,8 @@ export interface Feed {
 
 export interface StartOptions {
   findClaude?: () => string | null;
+  findUv?: () => string | null;
+  whisperScript?: string; // tests stand in for Whisper
   appDir?: string;
   log?: (line: string) => void;
   syncOnStart?: boolean; // tests turn the syncs on a timer off
@@ -41,10 +45,15 @@ export async function start(config: Config, options: StartOptions = {}): Promise
   const write = options.log ?? log;
   const store = new Store(config.dataDir);
   const summarizer = new Summarizer(store, options.findClaude ?? findClaude, write);
+  const transcriber = new Transcriber(store, options.findUv ?? findUv,
+    { model: config.whisperModel, threads: config.whisperThreads, script: options.whisperScript }, write);
+  transcriber.after = () => summarizer.wake(); // an episode's transcript: its summary next
   const saver = new Saver(store, summarizer, { dir: config.knowledgeDir, remote: config.knowledgeRemote }, write);
+  saver.transcribe = () => transcriber.wake(); // an episode a save waits for
   summarizer.after = () => saver.wake(); // a video's summary may be what a save waits for
   const discover = new Discover(store, options.findClaude ?? findClaude, config.knowledgeDir, write);
   const syncer = new Syncer(store, () => {
+    transcriber.wake();
     summarizer.wake();
     saver.wake(true); // failed saves are tried again once per sync
     discover.wake(true); // new Discover items are scored; today's list is made
@@ -56,6 +65,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     store,
     syncer,
     summarizer,
+    transcriber,
     saver,
     discover,
     links: new Links(store, summarizer, write),
@@ -80,6 +90,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
   guard = new Guard({ publicOrigin, owner: config.owner, dev: config.dev, port });
   if (options.syncOnStart !== false) syncer.start(config.syncMinutes);
   saver.wake(); // saves left waiting when the server stopped
+  transcriber.wake(); // episodes left waiting
 
   let closed: Promise<void> | null = null;
   return {
@@ -88,6 +99,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     store,
     syncer,
     summarizer,
+    transcriber,
     saver,
     discover,
     updater,
@@ -95,6 +107,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
       closed ??= (async () => {
         syncer.stop();
         summarizer.close();
+        transcriber.close();
         saver.close();
         discover.close();
         updater.close();
@@ -103,6 +116,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
           if ('closeAllConnections' in server) (server as unknown as { closeAllConnections(): void }).closeAllConnections();
         });
         await summarizer.idle();
+        await transcriber.idle();
         await saver.idle();
         await discover.idle();
         // A sync running now may finish for a few seconds; one that takes

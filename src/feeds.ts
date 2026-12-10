@@ -16,13 +16,23 @@ export interface Entry {
   title: string;
   url: string;
   published: number | null;
-  kind: 'article' | 'video';
+  kind: 'article' | 'video' | 'podcast';
   content: string | null;
   description?: string | null; // a video's description (YouTube's media:description)
+  audio?: Audio | null; // an episode's audio (an RSS enclosure), in any feed
+}
+
+/** A podcast episode's audio, and its transcript when its feed names one. */
+export interface Audio {
+  url: string;
+  type: string | null;
+  duration: number | null; // seconds (itunes:duration)
+  transcript_url: string | null; // podcast:transcript, in a format with times
+  transcript_type: string | null;
 }
 
 export interface NewSource {
-  kind: 'feed' | 'youtube' | 'sitemap';
+  kind: 'feed' | 'youtube' | 'sitemap' | 'podcast';
   platform: string | null;
   site: string;
   title: string;
@@ -126,6 +136,70 @@ function atomContent(entry: Element, html: Document): string | null {
   return null;
 }
 
+// --- podcasts ------------------------------------------------------------------
+
+const AUDIO_EXTENSIONS = /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|mp4)$/i;
+
+/** Seconds from itunes:duration: 3725, 62:05 or 1:02:05. */
+export function parseDuration(value: string): number | null {
+  const text = value.trim();
+  if (!/^\d+(:\d{1,2}){0,2}(\.\d+)?$/.test(text)) return null;
+  const seconds = text.split(':').reduce((total, part) => total * 60 + Number.parseFloat(part), 0);
+  return seconds > 0 ? Math.round(seconds) : null;
+}
+
+// Transcript formats Feed reads, the best first: all have times.
+export const TRANSCRIPT_TYPES = ['application/json', 'text/vtt', 'application/x-subrip', 'application/srt', 'text/srt'];
+
+function transcriptOf(item: Element, baseUrl: string): { url: string; type: string } | null {
+  let best: { url: string; type: string; rank: number } | null = null;
+  for (const c of item.children) {
+    if (localName(c) !== 'transcript' || !c.getAttribute('url')) continue;
+    const type = (c.getAttribute('type') ?? '').toLowerCase().split(';')[0].trim();
+    const rank = TRANSCRIPT_TYPES.indexOf(type);
+    if (rank >= 0 && (!best || rank < best.rank)) best = { url: joinUrl(baseUrl, c.getAttribute('url')!), type, rank };
+  }
+  return best && { url: best.url, type: best.type };
+}
+
+/** The audio of an RSS item: its enclosure of an audio type (or, without a
+ * type, of an audio file's name). null for an item without one. */
+function rssAudio(item: Element, baseUrl: string): Audio | null {
+  for (const c of item.children) {
+    if (localName(c) !== 'enclosure') continue;
+    const url = (c.getAttribute('url') ?? '').trim();
+    const type = (c.getAttribute('type') ?? '').toLowerCase().trim() || null;
+    if (!url) continue;
+    let name = '';
+    try {
+      name = new URL(url, baseUrl).pathname;
+    } catch {
+      continue;
+    }
+    if (type ? !type.startsWith('audio/') : !AUDIO_EXTENSIONS.test(name)) continue;
+    const transcript = transcriptOf(item, baseUrl);
+    return {
+      url: joinUrl(baseUrl, url),
+      type,
+      duration: parseDuration(childText(item, 'duration')),
+      transcript_url: transcript?.url ?? null,
+      transcript_type: transcript?.type ?? null,
+    };
+  }
+  return null;
+}
+
+/** Whether a feed is a podcast: most of its items carry audio. */
+export function isPodcast(entries: Entry[]): boolean {
+  const withAudio = entries.filter((e) => e.audio).length;
+  return withAudio > 0 && withAudio * 2 >= entries.length;
+}
+
+/** A podcast's entries: those with audio are episodes. */
+export function episodes(entries: Entry[]): Entry[] {
+  return entries.map((e) => (e.audio && /^https?:\/\//.test(e.audio.url) ? { ...e, kind: 'podcast' as const } : e));
+}
+
 /** [title, entries] from RSS 2.0, RSS 1.0 or Atom. */
 export function parseFeed(data: Buffer | string, baseUrl: string): [string, Entry[]] {
   const doc = parseXml(data, 'feed');
@@ -145,13 +219,16 @@ export function parseFeed(data: Buffer | string, baseUrl: string): [string, Entr
       for (const c of item.children) {
         if (localName(c) === 'encoded' && (c.textContent ?? '').trim()) content = c.textContent;
       }
+      const audio = rssAudio(item, baseUrl);
       entries.push({
-        key: guid || link,
+        key: guid || link || audio?.url || '',
         title: cleanText(childText(item, 'title')),
-        url: joinUrl(baseUrl, link),
+        // An episode without a page of its own is found at its audio.
+        url: joinUrl(baseUrl, link || audio?.url || ''),
         published: parseDate(childText(item, 'pubdate', 'date')),
         kind: 'article',
-        content: content || childText(item, 'description') || null,
+        content: content || childText(item, 'description', 'summary') || null,
+        audio,
       });
     }
   } else if (kind === 'feed') {
@@ -268,14 +345,21 @@ export async function resolveSource(address: string): Promise<NewSource> {
   if ((parts.protocol !== 'http:' && parts.protocol !== 'https:') || !parts.hostname) {
     throw new FetchError('Enter a web address, such as https://example.com');
   }
-  if (YOUTUBE_HOSTS.has(parts.hostname.toLowerCase())) return resolveYoutube(url);
+  const host = parts.hostname.toLowerCase();
+  if (YOUTUBE_HOSTS.has(host)) return resolveYoutube(url);
+  if (SPOTIFY_HOSTS.has(host)) {
+    throw new FetchError("Spotify doesn't share podcast feeds. Paste the podcast's RSS address, or its page on Apple Podcasts or its website");
+  }
+  const appleId = applePodcastId(parts);
+  if (appleId) return resolveApplePodcast(appleId, url);
 
   const page = await fetchUrl(url, MAX_PAGE, { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' });
   const final = page.url;
   if (looksLikeFeed(page.contentType, page.body)) {
     try {
-      const [title] = parseFeed(page.body, final);
-      return { kind: 'feed', platform: platformOf(page.body.toString('utf8')), site: siteOf(final), title: title || siteOf(final), url: final, fetch_url: final };
+      const [title, entries] = parseFeed(page.body, final);
+      const kind = isPodcast(entries) ? 'podcast' : 'feed';
+      return { kind, platform: platformOf(page.body.toString('utf8')), site: siteOf(final), title: title || siteOf(final), url: final, fetch_url: final };
     } catch {
       // an XHTML page, for example
     }
@@ -305,7 +389,7 @@ export async function resolveSource(address: string): Promise<NewSource> {
       if (error instanceof FetchError) continue;
       throw error;
     }
-    if (entries.length) return { kind: 'feed', platform, site: siteOf(final), title: title || name, url: final, fetch_url: feedUrl };
+    if (entries.length) return { kind: isPodcast(entries) ? 'podcast' : 'feed', platform, site: siteOf(final), title: title || name, url: final, fetch_url: feedUrl };
   }
 
   if (platform === 'beehiiv') {
@@ -359,8 +443,50 @@ async function resolveYoutube(url: string): Promise<NewSource> {
   throw lastError;
 }
 
+// --- podcast directories --------------------------------------------------------
+
+const SPOTIFY_HOSTS = new Set(['open.spotify.com', 'spotify.com', 'www.spotify.com', 'podcasters.spotify.com', 'spotify.link']);
+
+// Tests point this at a stand-in.
+export const apple = { lookup: 'https://itunes.apple.com/lookup' };
+
+/** The id of a podcast on Apple Podcasts (podcasts.apple.com/…/id123) or
+ * Overcast (overcast.fm/itunes123), which looks podcasts up there; null for
+ * any other address. */
+export function applePodcastId(url: URL): string | null {
+  const host = url.hostname.toLowerCase();
+  if (host === 'podcasts.apple.com' || host === 'itunes.apple.com') return /\/id(\d+)(?:\/|$)/.exec(url.pathname)?.[1] ?? null;
+  if (host === 'overcast.fm' || host === 'www.overcast.fm') return /^\/itunes(\d+)(?:\/|$)/.exec(url.pathname)?.[1] ?? null;
+  return null;
+}
+
+/** A podcast on Apple Podcasts, by the feed Apple names for it. */
+async function resolveApplePodcast(id: string, page: string): Promise<NewSource> {
+  const lookup = new URL(apple.lookup);
+  lookup.searchParams.set('id', id);
+  lookup.searchParams.set('entity', 'podcast');
+  const answer = await fetchUrl(lookup.href, MAX_PAGE, { accept: 'application/json' });
+  let feedUrl = '';
+  try {
+    const results = JSON.parse(answer.body.toString('utf8')).results;
+    const found = Array.isArray(results) ? results.find((r: Record<string, unknown>) => typeof r?.feedUrl === 'string') : null;
+    feedUrl = found ? String(found.feedUrl) : '';
+  } catch {
+    throw new FetchError("Apple Podcasts' answer could not be read");
+  }
+  if (!/^https?:\/\//.test(feedUrl)) throw new FetchError("Apple Podcasts names no feed for this podcast; it may be one only Apple's app plays");
+  const feed = await fetchUrl(feedUrl, MAX_FEED, { accept: FEED_ACCEPT });
+  const [title, entries] = parseFeed(feed.body, feed.url);
+  if (!isPodcast(entries)) throw new FetchError('The feed Apple Podcasts names has no episodes with audio');
+  const pageUrl = new URL(page);
+  pageUrl.search = '';
+  pageUrl.hash = '';
+  return { kind: 'podcast', platform: null, site: siteOf(feed.url), title: title || 'Podcast', url: pageUrl.href, fetch_url: feed.url };
+}
+
 export async function fetchEntries(source: { kind: string; fetch_url: string }): Promise<Entry[]> {
   const feed = await fetchUrl(source.fetch_url, MAX_FEED, { accept: FEED_ACCEPT });
   if (source.kind === 'sitemap') return newest(parseSitemap(feed.body));
-  return newest(parseFeed(feed.body, feed.url)[1]);
+  const entries = newest(parseFeed(feed.body, feed.url)[1]);
+  return source.kind === 'podcast' ? episodes(entries) : entries;
 }

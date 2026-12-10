@@ -1091,9 +1091,8 @@ describe('summaries of Discover items', () => {
 
   const discoverVideo = () => feed.feed.store.query<{ id: number; description: string }>("SELECT id, description FROM items WHERE title = 'A Discover video'")[0];
 
-  test('with summaries on, Following videos get one by themselves; a Discover video when it is opened', async () => {
+  test('Following videos get a summary by themselves; a Discover video when it is opened', async () => {
     channels();
-    await feed.api('POST', '/api/settings', { summaries: true });
     await feed.api('POST', '/api/sync');
     await settled();
     assert.deepEqual(roles(), ['summary'], 'the Following video only');
@@ -1120,12 +1119,12 @@ describe('summaries of Discover items', () => {
     const video = discoverVideo();
     assert.deepEqual(await feed.api('POST', `/api/items/${video.id}/open`), { ok: true, asked: true }, 'asked before its transcript is there');
     assert.ok(feed.feed.store.query<{ asked_at: number | null }>('SELECT asked_at FROM videos WHERE item_id = ?', [video.id])[0].asked_at);
-    await feed.api('POST', `/api/sources/${pool}/tier`, { tier: 'following' }); // with summaries off
+    await feed.api('POST', `/api/sources/${pool}/tier`, { tier: 'following' });
     web.pages.set('/youtubei/v1/player?prettyPrint=false', [200, 'application/json', player('{web}/api/timedtext?v=abcdefghijk')]);
     await feed.api('POST', '/api/sync');
     await settled();
     assert.equal((await feed.api('GET', `/api/items/${video.id}`)).summary_state, 'ready');
-    assert.deepEqual(roles(), ['summary'], 'the opened video, not the other one (summaries are off)');
+    assert.deepEqual(roles(), ['summary', 'summary'], 'the opened video first, then the Following one, new there');
 
     // Saved: the other Discover video gets its summary (the save itself fails: no knowledge repo here).
     const store = feed.feed.store;
@@ -1140,10 +1139,11 @@ describe('summaries of Discover items', () => {
 
   test('a video whose summaries failed in Following gets one when first opened in Discover; an ask waiting stays as it is', async () => {
     const pool = channels();
-    await feed.api('POST', '/api/sync'); // summaries off: no summaries
+    await feed.api('POST', '/api/sync');
+    await settled(); // the Following video's summary
     const store = feed.feed.store;
     const video = discoverVideo();
-    // Its tries used up while its source was in Following, with summaries on.
+    // Its tries used up while its source was in Following.
     store.run("UPDATE videos SET tries = ?, summary_error = 'Claude Code: Not logged in' WHERE item_id = ?", [MAX_ATTEMPTS, video.id]);
     assert.equal((await feed.api('GET', `/api/items/${video.id}`)).summary_state, 'failed');
     assert.deepEqual(await feed.api('POST', `/api/items/${video.id}/open`), { ok: true, asked: true });

@@ -3,6 +3,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { DEFAULT_WHISPER_MODEL, DEFAULT_WHISPER_THREADS } from './transcriber.ts';
 
 export const DEFAULT_PORT = 47230;
 export const DEFAULT_SYNC_MINUTES = 60;
@@ -18,6 +19,8 @@ export interface Config {
   knowledgeDir: string; // the clone of the knowledge repo that Save writes to
   knowledgeRemote: string | null; // cloned when the clone is missing; null: never (--dev without one)
   updates: boolean; // the Update button pulls main and restarts the service (deploy/deploy)
+  whisperModel: string; // the Whisper model that transcribes podcast episodes
+  whisperThreads: number; // the processor threads it may use
 }
 
 export class ConfigError extends Error {}
@@ -35,6 +38,9 @@ const USAGE = `Usage: node src/server.ts [options]
                        ${DEFAULT_KNOWLEDGE_REMOTE}; with --dev none)
   --updates            the Update button in Settings runs deploy/deploy: pulls main and
                        restarts the service (FEED_UPDATES=1; deploy/feed.service sets it)
+  --whisper-model M    the Whisper model for podcast transcripts (FEED_WHISPER_MODEL,
+                       default ${DEFAULT_WHISPER_MODEL})
+  --whisper-threads N  processor threads Whisper may use (FEED_WHISPER_THREADS, default ${DEFAULT_WHISPER_THREADS})
   --dev                development: localhost allowed, no Tailscale login needed (FEED_DEV=1)`;
 
 function stateDir(env: NodeJS.ProcessEnv): string {
@@ -73,6 +79,8 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
         'knowledge-dir': { type: 'string' },
         'knowledge-remote': { type: 'string' },
         updates: { type: 'boolean' },
+        'whisper-model': { type: 'string' },
+        'whisper-threads': { type: 'string' },
         dev: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -94,6 +102,9 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
   const knowledgeDir = path.resolve(parsed['knowledge-dir'] || env.FEED_KNOWLEDGE_DIR || path.join(dataDir, 'knowledge'));
   // A dev server clones nothing by itself, so it never pushes to the real repo by accident.
   const knowledgeRemote = (parsed['knowledge-remote'] ?? env.FEED_KNOWLEDGE_REMOTE ?? (dev ? '' : DEFAULT_KNOWLEDGE_REMOTE)).trim() || null;
+  const whisperModel = (parsed['whisper-model'] ?? env.FEED_WHISPER_MODEL ?? '').trim() || DEFAULT_WHISPER_MODEL;
+  if (!/^[\w./-]+$/.test(whisperModel)) throw new ConfigError('The Whisper model is a name such as large-v3-turbo');
+  const whisperThreads = number(parsed['whisper-threads'] ?? env.FEED_WHISPER_THREADS ?? String(DEFAULT_WHISPER_THREADS), 'The Whisper threads', 1, 256);
   if (!dev && !origin) throw new ConfigError(`Set --public-origin (or FEED_PUBLIC_ORIGIN), or run with --dev.\n\n${USAGE}`);
   if (!dev && !owner) throw new ConfigError(`Set --owner (or FEED_OWNER) to the Tailscale login allowed in, or run with --dev.\n\n${USAGE}`);
   return {
@@ -106,6 +117,8 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
     knowledgeDir,
     knowledgeRemote,
     updates,
+    whisperModel,
+    whisperThreads,
   };
 }
 

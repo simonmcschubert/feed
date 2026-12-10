@@ -5,6 +5,7 @@
 // through (DNS rebinding). No proxies from the environment.
 
 import dns from 'node:dns';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -117,16 +118,17 @@ export interface Fetched {
 export interface FetchOptions {
   accept?: string;
   data?: Buffer; // a JSON body to POST
+  file?: string; // the body is written to this file (made or replaced), not kept: an episode's audio
 }
 
 /** GET url, or POST it JSON; follows redirects. Throws FetchError. */
-export async function fetchUrl(address: string, limit: number, { accept = '*/*', data }: FetchOptions = {}): Promise<Fetched> {
+export async function fetchUrl(address: string, limit: number, { accept = '*/*', data, file }: FetchOptions = {}): Promise<Fetched> {
   let url = parseUrl(address);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     checkUrl(url);
     let result: Answer;
     try {
-      result = await request(url, limit, accept, data);
+      result = await request(url, limit, accept, data, file);
     } catch (error) {
       if (error instanceof FetchError) throw error;
       throw new FetchError(`Cannot reach ${url.href}: ${(error as Error)?.message ?? error}`);
@@ -143,7 +145,7 @@ export async function fetchUrl(address: string, limit: number, { accept = '*/*',
 
 type Answer = Fetched | { status: number; location: string };
 
-function request(url: URL, limit: number, accept: string, data: Buffer | undefined): Promise<Answer> {
+function request(url: URL, limit: number, accept: string, data: Buffer | undefined, file?: string): Promise<Answer> {
   const headers: Record<string, string> = {
     'User-Agent': USER_AGENT,
     Accept: accept,
@@ -158,10 +160,12 @@ function request(url: URL, limit: number, accept: string, data: Buffer | undefin
   const module = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
     let settled = false;
+    let sink: fs.WriteStream | null = null;
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
       req.destroy();
+      sink?.destroy();
       if (error instanceof FetchError) reject(error);
       else reject(new FetchError(`Cannot reach ${url.href}: ${(error as Error)?.message ?? error}`));
     };
@@ -195,6 +199,11 @@ function request(url: URL, limit: number, accept: string, data: Buffer | undefin
       else if (encoding === 'br') stream = response.pipe(zlib.createBrotliDecompress());
       const chunks: Buffer[] = [];
       let size = 0;
+      if (file) {
+        sink = fs.createWriteStream(file, { mode: 0o600 });
+        sink.on('error', (error) => fail(new FetchError(`Cannot write ${file}: ${error.message}`)));
+        sink.on('drain', () => stream.resume());
+      }
       stream.on('data', (chunk: Buffer) => {
         size += chunk.length;
         if (size > limit) {
@@ -202,13 +211,22 @@ function request(url: URL, limit: number, accept: string, data: Buffer | undefin
           (stream as NodeJS.ReadableStream & { destroy?: () => void }).destroy?.();
           return;
         }
-        chunks.push(chunk);
+        if (sink) {
+          if (!sink.write(chunk)) stream.pause();
+        } else {
+          chunks.push(chunk);
+        }
       });
       stream.on('error', fail);
       stream.on('end', () => {
         if (settled) return;
-        settled = true;
-        resolve({ url: url.href, contentType: String(response.headers['content-type'] ?? ''), body: Buffer.concat(chunks) });
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve({ url: url.href, contentType: String(response.headers['content-type'] ?? ''), body: Buffer.concat(chunks) });
+        };
+        if (sink) sink.end(done);
+        else done();
       });
     });
     req.on('timeout', () => fail(new FetchError(`Cannot reach ${url.href}: timed out`)));

@@ -1,6 +1,7 @@
-// A sync: fetches the sources, then the pages of new articles and the
-// transcripts of new videos, and cleans up and saves the articles with their
-// images. The summarizer follows after each sync.
+// A sync: fetches the sources, then the pages of new articles, the
+// transcripts of new videos and those podcasts publish for their episodes,
+// and cleans up and saves the articles with their images. The transcriber
+// and the summarizer follow after each sync.
 
 import { clean, downloadImages, type Pending } from './articles.ts';
 import { FetchError, decodeHtml, fetchUrl } from './fetch.ts';
@@ -8,13 +9,13 @@ import { MAX_PAGE, fetchEntries, headInfo, pageTitle } from './feeds.ts';
 import { localDate } from './knowledge.ts';
 import { Lock, mapLimit } from './limit.ts';
 import { ADDED, KEEP_READ_DAYS, clock, type Store } from './store.ts';
-import { fetchTranscript } from './transcripts.ts';
+import { fetchPodcastTranscript, fetchTranscript } from './transcripts.ts';
 
 const WORKERS = 6;
 const CLEANERS = 3;
 
 // Tests stand in for these.
-export const steps = { fetchEntries, fetchTranscript };
+export const steps = { fetchEntries, fetchTranscript, fetchPodcastTranscript };
 
 export interface SyncResult {
   added: number;
@@ -63,7 +64,9 @@ export async function sync(store: Store, sourceIds: number[] | null = null): Pro
     }),
     mapLimit(store.transcriptsToFetch(), WORKERS, async (item) => {
       try {
-        store.transcriptFetched(item.id, await steps.fetchTranscript(item.url));
+        store.transcriptFetched(item.id, item.kind === 'podcast'
+          ? await steps.fetchPodcastTranscript(item.transcript_url!, item.transcript_type ?? '')
+          : await steps.fetchTranscript(item.url));
       } catch (error) {
         if (!(error instanceof FetchError)) throw error;
         store.transcriptFailed(item.id, error.message);

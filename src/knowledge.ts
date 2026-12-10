@@ -179,7 +179,7 @@ export function transcriptText(transcript: Transcript): string {
 
 export interface KnowledgeItem {
   title: string;
-  kind: string; // video | article
+  kind: string; // video | podcast | article
   source: string | null;
   url: string | null;
   published: string | null; // YYYY-MM-DD

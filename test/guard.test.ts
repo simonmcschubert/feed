@@ -47,16 +47,23 @@ test('settings from flags and the environment', () => {
   assert.deepEqual(config, {
     port: 47230, dataDir: '/state/feed', dev: false, publicOrigin: PUBLIC, owner: 'owner@github', syncMinutes: 60,
     knowledgeDir: '/state/feed/knowledge', knowledgeRemote: 'git@github.com:simonmcschubert/knowledge.git', updates: false,
+    whisperModel: 'large-v3-turbo', whisperThreads: 8,
   });
   const fromEnv = parseConfig([], {
     FEED_PUBLIC_ORIGIN: PUBLIC, FEED_OWNER: 'o@github', FEED_PORT: '9000', FEED_SYNC_MINUTES: '15', FEED_DATA: '/d',
-    FEED_KNOWLEDGE_DIR: '/k', FEED_KNOWLEDGE_REMOTE: '/srv/knowledge.git', FEED_UPDATES: '1',
+    FEED_KNOWLEDGE_DIR: '/k', FEED_KNOWLEDGE_REMOTE: '/srv/knowledge.git', FEED_UPDATES: '1', FEED_WHISPER_MODEL: 'small', FEED_WHISPER_THREADS: '4',
   });
-  assert.deepEqual(fromEnv, { port: 9000, dataDir: '/d', dev: false, publicOrigin: PUBLIC, owner: 'o@github', syncMinutes: 15, knowledgeDir: '/k', knowledgeRemote: '/srv/knowledge.git', updates: true });
+  assert.deepEqual(fromEnv, {
+    port: 9000, dataDir: '/d', dev: false, publicOrigin: PUBLIC, owner: 'o@github', syncMinutes: 15, knowledgeDir: '/k', knowledgeRemote: '/srv/knowledge.git', updates: true,
+    whisperModel: 'small', whisperThreads: 4,
+  });
   assert.equal((parseConfig(['--dev', '--updates'], {}) as { updates: boolean }).updates, true);
   assert.equal((parseConfig(['--port', '1234'], { FEED_PORT: '9000', FEED_DEV: '1' }) as { port: number }).port, 1234, 'flags win');
   const devConfig = parseConfig(['--dev', '--port', '8123', '--data', '/tmp/feed-dev'], {});
-  assert.deepEqual(devConfig, { port: 8123, dataDir: '/tmp/feed-dev', dev: true, publicOrigin: null, owner: null, syncMinutes: 60, knowledgeDir: '/tmp/feed-dev/knowledge', knowledgeRemote: null, updates: false }, 'a dev server clones nothing by itself, nor updates');
+  assert.deepEqual(devConfig, {
+    port: 8123, dataDir: '/tmp/feed-dev', dev: true, publicOrigin: null, owner: null, syncMinutes: 60, knowledgeDir: '/tmp/feed-dev/knowledge', knowledgeRemote: null, updates: false,
+    whisperModel: 'large-v3-turbo', whisperThreads: 8,
+  }, 'a dev server clones nothing by itself, nor updates');
   const devRemote = parseConfig(['--dev', '--knowledge-dir', '/tmp/k', '--knowledge-remote', '/tmp/k.git'], {}) as { knowledgeDir: string; knowledgeRemote: string };
   assert.deepEqual([devRemote.knowledgeDir, devRemote.knowledgeRemote], ['/tmp/k', '/tmp/k.git']);
   assert.equal(parseConfig(['--help'], {}), 'help');
@@ -65,4 +72,7 @@ test('settings from flags and the environment', () => {
   assert.throws(() => parseConfig(['--dev', '--port', 'x'], {}), /port/);
   assert.throws(() => parseConfig(['--dev', '--public-origin', 'ftp://x'], {}), /http/);
   assert.throws(() => parseConfig(['--bogus'], {}), ConfigError);
+  assert.throws(() => parseConfig(['--dev', '--whisper-threads', '0'], {}), /Whisper threads/);
+  assert.throws(() => parseConfig(['--dev', '--whisper-model', 'large; rm -rf'], {}), /Whisper model/);
+  assert.equal((parseConfig(['--dev', '--whisper-model', 'Systran/faster-whisper-small'], {}) as { whisperModel: string }).whisperModel, 'Systran/faster-whisper-small');
 });

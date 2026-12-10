@@ -20,10 +20,14 @@ const state = {
   serverSyncing: false, // a sync runs on the server, asked for here or not
   readerStyle: null, // Settings > Reader: one of READER_STYLES
   templates: [], // Settings > Summaries: {id, name, prompt}
-  // Claude Code's summaries: on (for new videos), claude (found), template
-  // (the default's id), waiting (videos), running, working (a video's id),
-  // error (of the last one), model.
-  summaries: { on: false, claude: false, template: null, waiting: 0, running: false, working: null, error: '', model: '' },
+  // Claude Code's summaries: claude (found), template (the default's id),
+  // waiting (items), running, working (an item's id), error (of the last
+  // one), model.
+  summaries: { claude: false, template: null, waiting: 0, running: false, working: null, error: '', model: '' },
+  // Whisper's transcripts of podcast episodes: whisper (uv found), running,
+  // working (an episode's id), progress (0 to 1), error (of the last one),
+  // model, waiting (episodes).
+  transcripts: { whisper: false, running: false, working: null, progress: null, error: '', model: '', waiting: 0 },
   // Saves to the knowledge repo: running, working (an item's id), error (of
   // the last one), waiting (items), dir (the clone), remote, model (topics).
   saves: { running: false, working: null, error: '', waiting: 0, dir: '', remote: null, model: '' },
@@ -119,6 +123,7 @@ async function load() {
   state.serverSyncing = data.syncing;
   state.templates = data.templates;
   state.summaries = data.summaries;
+  state.transcripts = data.transcripts;
   state.saves = data.saves;
   if (!state.templates.some((t) => t.id === state.pickedTemplate)) state.pickedTemplate = null;
   // Only this page changes the style, so the server's copy is read once.
@@ -175,8 +180,8 @@ async function sync() {
 }
 
 // An article opened while it was still being saved shows its text once
-// the sync has saved it; a video, its transcript and summary once they
-// come. True when the reader has something new to show.
+// the sync has saved it; a video or an episode, its transcript and summary
+// once they come. True when the reader has something new to show.
 async function refreshReader() {
   if (state.view !== 'reader') return false;
   const open = state.reader;
@@ -200,7 +205,7 @@ async function refreshReader() {
   // Marked read or unread on another device.
   const readChanged = Boolean(item.read_at) !== Boolean(open.read_at);
   if (readChanged) open.read_at = item.read_at;
-  if (open.kind === 'video') {
+  if (isMedia(open)) {
     fresh = await api('GET', `/api/items/${item.id}`);
     if ([...VIDEO_FIELDS, ...SAVE_FIELDS].every((key) => JSON.stringify(fresh[key]) === JSON.stringify(open[key]))) return readChanged;
   } else {
@@ -215,7 +220,10 @@ async function refreshReader() {
   return true;
 }
 
-const VIDEO_FIELDS = ['transcript', 'transcript_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
+const VIDEO_FIELDS = ['transcript', 'transcript_error', 'transcribe_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
+
+// A video or a podcast episode: a transcript and a summary, no article.
+const isMedia = (item) => item?.kind === 'video' || item?.kind === 'podcast';
 const SAVE_FIELDS = ['reaction', 'save_state', 'save_error', 'save_attempts', 'save_topic', 'save_path'];
 // What can change of an item the reader shows: an article's text comes with its state.
 const ITEM_FIELDS = ['read_at', 'state', 'error', ...VIDEO_FIELDS, ...SAVE_FIELDS, 'save_note'];
@@ -228,7 +236,7 @@ async function watch() {
   if (watching) return;
   watching = true;
   try {
-    while (state.summaries.running || state.serverSyncing || state.saves.running || state.discover.running || state.discover.preparing) {
+    while (state.summaries.running || state.transcripts.running || state.serverSyncing || state.saves.running || state.discover.running || state.discover.preparing) {
       await new Promise((resolve) => setTimeout(resolve, 3000));
       if ((state.syncing && !syncWaits) || state.adding || state.link.adding) continue; // they load and render themselves
       await refresh();
@@ -262,7 +270,9 @@ function signature() {
   const row = (i) => `${i.id}.${i.state}.${i.summary_state}.${i.read_at ? 1 : 0}.${i.reaction}.${i.save_state}`;
   const { working, waiting, error, picks, profileRevision, sources, suggestion, claude, day, made, preparing } = state.discover;
   const discover = JSON.stringify([working, waiting, error, profileRevision, sources, suggestion?.id ?? null, claude, day, made, preparing]);
-  return `${state.summaries.working}:${state.saves.working}:${state.serverSyncing}:${discover}:` +
+  const { working: transcribing, progress } = state.transcripts;
+  const heard = transcribing === null ? '' : `${transcribing}.${Math.floor((progress ?? 0) * 20)}`; // in steps of 5%
+  return `${state.summaries.working}:${heard}:${state.saves.working}:${state.serverSyncing}:${discover}:` +
     `${state.sources.map((s) => `${s.id}.${s.tier}`).join()}:` +
     `${state.items.map(row).join()}:${picks.map((i) => `${row(i)}.${i.rank}`).join()}`;
 }
@@ -409,7 +419,7 @@ async function openItem(item) {
   let asked = false;
   try {
     asked = (await api('POST', `/api/items/${item.id}/open`)).asked;
-    if (item.state === 'ready' || item.kind === 'video') full = await api('GET', `/api/items/${item.id}`);
+    if (item.state === 'ready' || isMedia(item)) full = await api('GET', `/api/items/${item.id}`);
   } catch (error) {
     toast(error.message);
     return;
@@ -461,8 +471,9 @@ function openUrl(url) {
   if (linkAttributes(url, state.openInApps).href !== url) toast('Opening in Omarchy…');
 }
 
-// Asks for a summary of the open video with the template picked in the
-// reader; it is made next.
+// Asks for a summary of the open video or episode with the template picked
+// in the reader; it is made next (an episode without a transcript is
+// transcribed first).
 async function summarize(item) {
   if (!canSummarize(item)) return;
   try {
@@ -477,8 +488,8 @@ async function summarize(item) {
 }
 
 function canSummarize(item) {
-  return item?.kind === 'video' && item.transcript && item.summary_state !== 'waiting'
-    && state.summaries.claude && state.templates.length > 0;
+  return isMedia(item) && (item.transcript || (item.kind === 'podcast' && state.transcripts.whisper))
+    && item.summary_state !== 'waiting' && state.summaries.claude && state.templates.length > 0;
 }
 
 async function saveSettings(body) {
@@ -873,17 +884,21 @@ function updated() {
     line = `Updated ${time}` + (failed ? ` · ${failed} ${failed === 1 ? 'source' : 'sources'} failed` : '');
   }
   const { claude, running, waiting, error } = state.summaries;
-  const kinds = new Set(state.items.filter((i) => i.summary_state === 'waiting').map((i) => i.kind));
-  const [one, many] = !kinds.has('article') ? ['video', 'videos'] : kinds.has('video') ? ['item', 'items'] : ['article', 'articles'];
+  const kinds = new Set(state.items.filter((i) => i.summary_state === 'waiting' && (i.kind !== 'podcast' || i.transcribed)).map((i) => i.kind));
+  const [one, many] = kinds.size > 1 ? ['item', 'items'] : kinds.has('article') ? ['article', 'articles'] : kinds.has('podcast') ? ['episode', 'episodes'] : ['video', 'videos'];
   const more = claude && running && waiting ? `summarizing ${waiting} ${waiting === 1 ? one : many}`
     : claude && error && waiting ? 'a summary failed' : '';
+  const heard = state.transcripts;
+  const transcribing = heard.whisper && heard.working !== null
+    ? `transcribing ${Math.max(1, heard.waiting)} ${heard.waiting > 1 ? 'episodes' : 'episode'}${heard.progress ? ` (${Math.round(heard.progress * 100)}%)` : ''}`
+    : heard.whisper && heard.error && heard.waiting ? 'a transcription failed' : '';
   const saves = state.saves;
   const saving = saves.working !== null ? 'saving to knowledge' : saves.error && saves.waiting ? 'a save failed' : '';
   const discover = state.discover;
   const scoring = discover.working === 'scoring' ? `scoring ${discover.waiting} for Discover`
     : discover.working === 'drafting' ? 'drafting the profile'
     : discover.working === 'suggesting' ? 'looking at the profile' : '';
-  return [line, more, saving, scoring].filter(Boolean).join(' · ');
+  return [line, transcribing, more, saving, scoring].filter(Boolean).join(' · ');
 }
 
 function setStatus(text) {
@@ -1017,8 +1032,27 @@ function discoverLine() {
 
 const NO_CLAUDE_DISCOVER = 'Discover needs Claude Code on the server, which Feed did not find. Install it there and log in by running claude once.';
 
+// ▶ a video, ♪ a podcast episode, ¶ an article.
+function kindIcon(item) {
+  const [mark, name] = item.kind === 'video' ? ['▶', 'video'] : item.kind === 'podcast' ? ['♪', 'podcast'] : ['¶', ''];
+  return h('span', { class: name ? `kind ${name}` : 'kind', 'aria-label': item.kind }, mark);
+}
+
+// A video or an episode waiting for its summary: being summarized, or an
+// episode being transcribed (or waiting for that).
+function summaryFlag(item) {
+  if (item.summary_state !== 'waiting' || !state.summaries.claude) return null;
+  if (item.kind === 'podcast' && !item.transcribed) return state.transcripts.whisper ? h('span', { class: 'flag' }, 'transcribing') : null;
+  return h('span', { class: 'flag' }, 'summarizing');
+}
+
+// "Some Podcast · 12 Dec · 58 min"
+function rowMeta(item, at) {
+  return [sourceName(item), when(at), item.kind === 'podcast' && item.duration ? `${Math.max(1, Math.round(item.duration / 60))} min` : null].filter(Boolean).join(' · ');
+}
+
 function pickRow(item, index) {
-  const flag = item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing') : null;
+  const flag = summaryFlag(item);
   return h(
     'li',
     {
@@ -1026,11 +1060,11 @@ function pickRow(item, index) {
       onclick: () => { state.selected = index; openItem(item); },
     },
     h('span', { class: 'rank', 'aria-label': `Number ${item.rank}` }, String(item.rank)),
-    h('span', { class: item.kind === 'video' ? 'kind video' : 'kind', 'aria-label': item.kind }, item.kind === 'video' ? '▶' : '¶'),
+    kindIcon(item),
     h('span', { class: 'title' }, item.title),
     item.wildcard ? h('span', { class: 'flag wild', title: 'From a source not among the nine and outside the profile (or else among its lowest scores), so Discover does not narrow down to it' }, 'Wildcard') : null,
     flag,
-    h('span', { class: 'meta' }, `${sourceName(item)} · ${when(item.published || item.added_at)}`),
+    h('span', { class: 'meta' }, rowMeta(item, item.published || item.added_at)),
     reactionButtons(item),
     h('span', { class: 'reason' },
       h('span', { class: 'score', title: 'How well it fits the profile, 0 to 100 (Claude)' }, String(item.score)), ' ', item.reason),
@@ -1042,18 +1076,17 @@ function feedRow(item, index) {
   const added = sourceOf(item)?.kind === 'added';
   const flag = item.kind === 'article' && item.state === 'failed' ? h('span', { class: 'flag bad', title: item.error || '' }, 'not saved')
     : item.kind === 'article' && item.state !== 'ready' ? h('span', { class: 'flag' }, 'saving')
-    : item.summary_state === 'waiting' && state.summaries.claude ? h('span', { class: 'flag' }, 'summarizing')
-    : null;
+    : summaryFlag(item);
   return h(
     'li',
     {
       class: ['item', item.read_at ? 'read' : '', index === state.selected ? 'selected' : ''].join(' ').trim(),
       onclick: () => { state.selected = index; openItem(item); },
     },
-    h('span', { class: item.kind === 'video' ? 'kind video' : 'kind', 'aria-label': item.kind }, item.kind === 'video' ? '▶' : '¶'),
+    kindIcon(item),
     h('span', { class: 'title' }, item.title),
     flag,
-    h('span', { class: 'meta' }, `${sourceName(item)} · ${when(added ? item.added_at : item.published || item.added_at)}`),
+    h('span', { class: 'meta' }, rowMeta(item, added ? item.added_at : item.published || item.added_at)),
     reactionButtons(item),
   );
 }
@@ -1095,8 +1128,9 @@ function saveState(item, press) {
 function savingText(item) {
   if (item.save_state === 'saving' || state.saves.working === item.id) return 'Saving to knowledge: Claude picks the topic and tags, then Feed commits and pushes the file.';
   if (!state.summaries.claude) return NO_CLAUDE_SAVE;
-  if (item.kind === 'video' && item.summary_state === 'waiting') return 'Saving to knowledge once Claude has summarized the video.';
-  if (item.kind === 'video' && !item.summary_state) return 'Saving to knowledge once the video has its transcript and summary.';
+  if (item.kind === 'podcast' && !item.transcript && !item.transcribed) return 'Saving to knowledge once the episode is transcribed and summarized.';
+  if (isMedia(item) && item.summary_state === 'waiting') return `Saving to knowledge once Claude has summarized the ${what(item)}.`;
+  if (isMedia(item) && !item.summary_state) return `Saving to knowledge once the ${what(item)} has its transcript and summary.`;
   if (item.kind === 'article' && item.state !== 'ready') return 'Saving to knowledge once the article is saved here.';
   return 'Saving to knowledge after the items before it.';
 }
@@ -1141,10 +1175,10 @@ function renderReader() {
     h('span', { class: 'grow' }),
     reactionButtons(item),
     h('button', { onclick: () => setRead(item, !item.read_at), title: 'm' }, item.read_at ? 'Mark unread' : 'Mark read'),
-    link(item.url, { class: 'button', title: 'o' }, item.kind === 'video' ? 'Watch on YouTube' : 'Open original'),
+    link(item.url, { class: 'button', title: 'o' }, item.kind === 'video' ? 'Watch on YouTube' : item.kind === 'podcast' ? 'Episode page' : 'Open original'),
   );
   const note = state.noting === item.id ? h('div', { class: 'reader-note' }, noteForm(item)) : null;
-  if (item.kind === 'video') {
+  if (isMedia(item)) {
     const article = videoReader(item);
     article.querySelector('.meta')?.after(...[discoverNote(item), saveLine(item)].filter(Boolean));
     main.replaceChildren(...[bar, note, article].filter(Boolean));
@@ -1204,6 +1238,7 @@ function articleSummary(item) {
 
 // Where a summary waiting or failed is; null for any other.
 function summaryNotice(item, what) {
+  if (item.kind === 'podcast' && !item.transcript) return transcriptNotice(item);
   const { claude, running, working } = state.summaries;
   if (item.summary_state === 'waiting') {
     if (!claude) return h('p', { class: 'notice' }, NO_CLAUDE);
@@ -1215,21 +1250,76 @@ function summaryNotice(item, what) {
   return null;
 }
 
-// A video: its summary, then its transcript.
+// Where an episode's transcript is, when it has none: Whisper makes it
+// on the server, as its summary needs it.
+function transcriptNotice(item) {
+  const { whisper, running, working, progress, model } = state.transcripts;
+  const notice = (text, bad = false) => h('p', { class: bad ? 'notice bad' : 'notice' }, text);
+  if (item.summary_state === 'failed') {
+    return notice(`The episode could not be transcribed: ${item.transcribe_error || 'unknown error'}. Summarize tries again.`, true);
+  }
+  if (item.summary_state !== 'waiting') return null;
+  if (!whisper) return notice(NO_UV);
+  if (working === item.id) {
+    return notice(`Whisper (${model}) is transcribing the episode on the server${progress ? `: ${Math.round(progress * 100)}%` : '…'} Claude summarizes it next.`);
+  }
+  if (item.transcribe_error) return notice(`The last try failed: ${item.transcribe_error}. Feed tries again after the next sync.`, true);
+  return notice(running ? 'Whisper transcribes the episode after the ones before it; Claude then summarizes it.'
+    : 'Whisper transcribes the episode after the next sync (r); Claude then summarizes it.');
+}
+
+const NO_UV = 'Transcripts of podcasts need uv on the server, which Feed did not find. Install it there (curl -LsSf https://astral.sh/uv/install.sh | sh).';
+
+// "video" or "episode", as the reader speaks of the item.
+const what = (item) => (item.kind === 'podcast' ? 'episode' : 'video');
+
+// The open episode's player, kept across renders (so it plays on while the
+// reader shows what comes in) until another episode opens. It loads the
+// audio from the podcast's host only once Play is pressed.
+let player = null; // {id, el}
+
+function audioPlayer(item) {
+  if (player?.id !== item.id) {
+    player?.el.pause();
+    player = { id: item.id, el: h('audio', { class: 'player', controls: true, preload: 'none', src: item.audio_url, 'aria-label': 'Play the episode' }) };
+  }
+  return player.el;
+}
+
+// Plays the open episode from a moment.
+function playFrom(item, seconds) {
+  const el = audioPlayer(item);
+  el.currentTime = seconds;
+  el.play().catch((error) => toast(`The episode can't be played here: ${error.message}`, 6000));
+}
+
+// A video or an episode: its summary, then its transcript; an episode with
+// its player and show notes above.
 function videoReader(item) {
   const transcript = item.transcript;
-  const length = transcript ? transcript.paragraphs.at(-1)[0] : 0;
-  const meta = [sourceName(item), when(item.published || item.added_at, true), length ? `${Math.max(1, Math.round(length / 60))} min video` : null];
-  const article = h('article', { class: 'reader video' },
+  const podcast = item.kind === 'podcast';
+  const length = podcast && item.duration ? item.duration : transcript ? transcript.paragraphs.at(-1)[0] : 0;
+  const meta = [sourceName(item), when(item.published || item.added_at, true), length ? `${Math.max(1, Math.round(length / 60))} min ${podcast ? 'episode' : 'video'}` : null];
+  const article = h('article', { class: podcast ? 'reader video podcast' : 'reader video' },
     h('h1', {}, item.title),
     h('p', { class: 'meta' }, meta.filter(Boolean).join(' · ')));
+  if (podcast) {
+    article.append(audioPlayer(item));
+    if (item.notes) article.append(h('details', { class: 'show-notes' }, h('summary', {}, 'Show notes'), h('p', {}, item.notes)));
+  }
+  if (!transcript && podcast) {
+    article.append(summarySection(item));
+    return article;
+  }
   if (!transcript) {
     article.append(h('p', { class: 'notice' }, item.transcript_error
       ? `No transcript: ${item.transcript_error}. Feed tries again during the next syncs, for two days.`
       : 'The transcript is fetched during the next sync (r).'));
     return article;
   }
-  const about = (transcript.auto ? 'Auto-generated captions' : 'Captions') + (transcript.language ? `, ${transcript.language}` : '');
+  const about = transcript.from === 'whisper' ? `Whisper${transcript.language ? `, ${transcript.language}` : ''}`
+    : transcript.from === 'podcast' ? 'The podcast’s transcript'
+    : (transcript.auto ? 'Auto-generated captions' : 'Captions') + (transcript.language ? `, ${transcript.language}` : '');
   article.append(
     summarySection(item),
     h('section', { class: 'transcript' },
@@ -1240,7 +1330,7 @@ function videoReader(item) {
 }
 
 function summarySection(item) {
-  const { claude, on } = state.summaries;
+  const { claude } = state.summaries;
   const head = h('div', { class: 'section-head' }, h('h2', {}, 'Summary'),
     item.summary_template && item.summary ? h('span', { class: 'about' }, item.summary_template) : null);
   if (claude && state.templates.length) {
@@ -1253,14 +1343,14 @@ function summarySection(item) {
     );
   }
   const section = h('section', { class: 'summary' }, head);
-  const notice = summaryNotice(item, 'video');
+  const notice = summaryNotice(item, what(item));
   if (notice) {
     section.append(notice);
   } else if (!item.summary) {
     section.append(h('p', { class: 'notice' }, !claude ? NO_CLAUDE
-      : !state.templates.length ? 'Add a template in Settings to summarize videos.'
-      : on ? 'This video is not summarized by itself, as it is older or read. Summarize it with the template picked above.'
-      : 'Summarize the video with the template picked above, or turn on summaries of new videos in Settings.'));
+      : !state.templates.length ? `Add a template in Settings to summarize ${what(item)}s.`
+      : item.kind === 'podcast' && !item.transcript && !state.transcripts.whisper ? NO_UV
+      : `Only new ${what(item)}s in Following are summarized by themselves; this one is older, read or in Discover. Summarize it with the template picked above${item.kind === 'podcast' && !item.transcript ? ': Whisper transcribes it first, on the server' : ''}.`));
   }
   if (item.summary) {
     section.append(h('div', { class: 'content' }, markdownNodes(parseMarkdown(item.summary), item)));
@@ -1287,12 +1377,16 @@ function inlineNodes(parts, item) {
     : part.type === 'strong' ? h('strong', {}, inlineNodes(part.children, item))
     : part.type === 'em' ? h('em', {}, inlineNodes(part.children, item))
     : part.type === 'code' ? h('code', {}, part.text)
-    : item.kind === 'video' ? timeLink(item, part.seconds, part.text)
+    : isMedia(item) ? timeLink(item, part.seconds, part.text)
     : part.text);
 }
 
-// A moment in the video, which plays it from there.
+// A moment in the video or the episode, which plays it from there: a video
+// on YouTube, an episode in the reader's player.
 function timeLink(item, seconds, text) {
+  if (item.kind === 'podcast') {
+    return h('a', { href: '#', class: 'time', title: `Play from ${clock(seconds)}`, onclick: (event) => { event.preventDefault(); playFrom(item, seconds); } }, text);
+  }
   return link(atTime(item.url, seconds), { class: 'time', title: `Watch from ${clock(seconds)}` }, text);
 }
 
@@ -1311,7 +1405,7 @@ function removedLine(removed) {
 }
 
 function renderSettings() {
-  const input = h('input', { type: 'text', name: 'url', placeholder: 'https://… a YouTube channel, a Substack or a site with an RSS feed', 'aria-label': 'Address', disabled: state.adding, autocomplete: 'off', spellcheck: 'false' });
+  const input = h('input', { type: 'text', name: 'url', placeholder: 'https://… a YouTube channel, a podcast, a Substack or a site with an RSS feed', 'aria-label': 'Address', disabled: state.adding, autocomplete: 'off', spellcheck: 'false' });
   const form = h('form', { class: 'add', onsubmit: async (e) => {
     e.preventDefault();
     const value = input.value.trim();
@@ -1348,7 +1442,7 @@ function renderSettings() {
     h('h2', {}, 'Sources'),
     sources,
     form,
-    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos open here with their transcript and summary. A single link goes in the Add link field of the Feed instead, and is listed under Added. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
+    h('p', { class: 'muted small' }, `A new source starts with its three newest items. The server syncs ${every} and when Sync is pressed. Articles are saved with their images and read here, without ads; videos and podcast episodes open here with their transcript and summary. A podcast is added by its RSS address, its page on Apple Podcasts, or its website. A single link goes in the Add link field of the Feed instead, and is listed under Added. Auto-save saves each new item of the source to knowledge, once it has its summary; the items there before are not saved.`),
     h('h2', { id: 'discover-heading' }, 'Discover'),
     h('div', { id: 'discover-settings' }, discoverSettings()),
     h('h2', {}, 'Summaries'),
@@ -1587,28 +1681,39 @@ function suggestionBox(suggestion, profile) {
       h('button', { type: 'button', onclick: () => decideSuggestion(suggestion, 'dismiss') }, 'Dismiss')));
 }
 
-// Settings > Summaries: summaries of new videos on or off, and the
-// templates, the default one picked.
+// Settings > Summaries: the default template, the templates, and Whisper,
+// which transcribes podcast episodes for their summaries.
 function summarySettings() {
-  const { claude, on, error, model } = state.summaries;
+  const { claude, error, model } = state.summaries;
+  const preset = state.summaries.template;
+  const heard = state.transcripts;
+  const defaultPicker = state.templates.length
+    ? h('label', { class: 'default-template' },
+        h('span', { class: 'name' }, 'Default template'),
+        h('select', { 'aria-label': 'Default template', onchange: (e) => saveSettings({ summaryTemplate: Number(e.target.value) }) },
+          state.templates.map((t) => h('option', { value: String(t.id), selected: t.id === preset }, t.name))),
+        h('span', { class: 'muted small' }, 'New videos and episodes, links added and saved articles follow it; the reader can pick another for one item.'))
+    : null;
   const templates = state.templates.length
     ? h('ul', { class: 'sources templates' }, state.templates.map((t) => h('li', {},
-        h('label', { class: 'grow' },
-          h('input', { type: 'radio', name: 'summary-template', checked: t.id === state.summaries.template, onchange: () => saveSettings({ summaryTemplate: t.id }) }),
-          h('span', { class: 'name' }, t.name),
+        h('div', { class: 'grow' },
+          h('span', { class: 'name' }, t.name, t.id === preset ? h('span', { class: 'flag' }, 'Default') : null),
           h('span', { class: 'meta' }, t.prompt.split('\n')[0])),
+        t.id === preset ? null : h('button', { onclick: () => saveSettings({ summaryTemplate: t.id }), title: 'New summaries follow this template' }, 'Make default'),
         h('button', { onclick: () => editTemplate({ ...t }) }, 'Edit'),
         h('button', { onclick: () => removeTemplate(t) }, 'Remove'))))
-    : h('p', { class: 'muted' }, 'No templates. Add one to summarize videos.');
+    : h('p', { class: 'muted' }, 'No templates. Add one to summarize videos and episodes.');
   return h('div', {},
-    h('label', { class: 'toggle' },
-      h('input', { type: 'checkbox', checked: on, disabled: !claude && !on, onchange: (e) => saveSettings({ summaries: e.target.checked }) }),
-      h('span', {}, 'Summarize new videos with Claude Code')),
-    h('p', { class: 'muted small' }, claude
-      ? `During a sync Feed fetches each new video's captions from YouTube. With this on, Claude (${model}) then summarizes the unread videos of the last week, through Claude Code on the server's Claude subscription: Feed sends it the transcript, the title and the channel, and the template. Any video can be summarized in the reader.`
+    h('p', { class: claude ? 'small' : 'small bad' }, claude
+      ? `Claude (${model}) summarizes each new video and podcast episode in Following by itself: those unread and added in the last week, through Claude Code on the server's Claude subscription. Feed sends it the transcript, the title and the channel or podcast, and the template. Discover items are summarized when opened; any video or episode can be summarized in the reader.`
       : NO_CLAUDE),
     error ? h('p', { class: 'small bad' }, `The last summary failed: ${error}`) : null,
-    h('p', { class: 'small' }, 'Templates say what a summary is to say. New videos follow the one picked.'),
+    h('p', { class: heard.whisper ? 'muted small' : 'small bad' }, heard.whisper
+      ? `A podcast episode without a transcript of its own is transcribed first on the server, by Whisper (${heard.model}), one at a time, at a low priority: it takes about a quarter of the episode's length. The audio is downloaded to the server for it and deleted after; it goes to no other service.`
+      : NO_UV),
+    heard.error ? h('p', { class: 'small bad' }, `The last transcription failed: ${heard.error}`) : null,
+    defaultPicker,
+    h('p', { class: 'small' }, 'Templates say what a summary is to say.'),
     templates,
     state.editing ? templateEditor() : h('button', { onclick: () => editTemplate({ id: null, name: '', prompt: '' }) }, 'New template'),
   );
@@ -1654,12 +1759,12 @@ const READER_STYLES = [
   ['system', 'System sans', 'Noto Sans or the system font'],
 ];
 
-const KIND_NAMES = { feed: 'RSS feed', youtube: 'channel feed', sitemap: 'site map (no feed)' };
+const KIND_NAMES = { feed: 'RSS feed', youtube: 'channel feed', sitemap: 'site map (no feed)', podcast: 'podcast' };
 const KEYS = [
   ['Ctrl+1 / Ctrl+2', 'Feed / Settings'],
   ['f / d', 'Following / Discover (the Feed’s tabs)'],
   ['j / k', 'Next / previous item (also ↓ / ↑)'],
-  ['Enter / o', 'Open the item: an article, or a video with its summary'],
+  ['Enter / o', 'Open the item: an article, or a video or an episode with its summary'],
   ['a', 'Add a link: a video or an article (Enter adds, Esc leaves the field)'],
   ['m', 'Mark read or unread'],
   ['+ / -', 'More / less like this (👍 / 👎); again: neither'],
@@ -1667,8 +1772,8 @@ const KEYS = [
   ['u', 'Unread or all items'],
   ['r', 'Sync'],
   ['Esc', 'Back to the feed'],
-  ['o (reader)', 'Open the original: an article in a new tab, a video in YouTube'],
-  ['s (reader)', 'Summarize the video (again) with the template picked'],
+  ['o (reader)', 'Open the original: an article or an episode’s page in a new tab, a video in YouTube'],
+  ['s (reader)', 'Summarize the video or the episode (again) with the template picked'],
 ];
 
 function when(seconds, long = false) {
@@ -1737,7 +1842,7 @@ addEventListener('keydown', (event) => {
     else if (key === '-') react(item, 'dislike');
     else if (key === 'b') askNote(item);
     else if (key === 'o') openUrl(item.url);
-    else if (key === 's' && item.kind === 'video') summarize(item);
+    else if (key === 's' && isMedia(item)) summarize(item);
     else if (key === 'j') scrollBy({ top: 120 });
     else if (key === 'k') scrollBy({ top: -120 });
     else return;

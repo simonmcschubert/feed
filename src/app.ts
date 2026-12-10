@@ -17,6 +17,7 @@ import { ADDED, DISCOVER_DAYS, KEEP_READ_DAYS, READER_STYLES, REACTIONS, TIERS, 
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
 import type { Updater } from './updater.ts';
+import type { Transcriber } from './transcriber.ts';
 
 export const APP_DIR = path.resolve(import.meta.dirname, '..', 'app');
 const MAX_BODY = 20 * 1024 * 1024;
@@ -24,9 +25,11 @@ export const MAX_NOTE = 500; // characters of the note written when saving
 const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
 
 // The page loads nothing from outside this server: articles are read from
-// local copies, and the browser refuses anything else.
+// local copies, and the browser refuses anything else. The one exception is
+// a podcast episode's audio, which its player in the reader loads from the
+// podcast's host once Play is pressed (preload none), as a podcast app does.
 export const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; " +
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; media-src https:; " +
   "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const FONTS = ['source-serif-4', 'source-serif-4-italic', 'inter', 'inter-italic', 'literata', 'literata-italic'];
@@ -48,6 +51,7 @@ export interface Deps {
   store: Store;
   syncer: Syncer;
   summarizer: Summarizer;
+  transcriber: Transcriber;
   saver: Saver;
   discover: Discover;
   links: Links;
@@ -88,7 +92,7 @@ export function shareMayAdd(method: string, header: (name: string) => string | u
 }
 
 export function createApp(deps: Deps): Hono {
-  const { store, syncer, summarizer, saver, discover, links, updater } = deps;
+  const { store, syncer, summarizer, transcriber, saver, discover, links, updater } = deps;
   const appDir = deps.appDir ?? APP_DIR;
   // The page as it was when the server started: a `git pull` changes the
   // files, not this server's code, and a page newer than its server may
@@ -187,11 +191,11 @@ export function createApp(deps: Deps): Hono {
       templates: store.templates(),
       summaries: {
         ...summarizer.snapshot(),
-        on: store.summariesOn(),
         template: preset ? preset.id : null,
         waiting: store.waitingSummaries(),
         model: SUMMARY_MODEL,
       },
+      transcripts: transcriber.snapshot(),
       saves: saver.snapshot(),
     });
   });
@@ -222,6 +226,7 @@ export function createApp(deps: Deps): Hono {
       const id = store.addSource(found, tier);
       return { id, result: await sync(store, [id]) };
     });
+    transcriber.wake();
     summarizer.wake();
     if (tier === 'discover') discover.wake(true); // its first items are scored
     const source = store.source(id)!;
@@ -240,8 +245,12 @@ export function createApp(deps: Deps): Hono {
     // source's items, no suggestion; the day's list is made after a sync or
     // by the Discover tab, and items an answer left out are tried again
     // after the next sync, as always.
-    if (tier === 'discover') discover.scoreSource(source.id);
-    else summarizer.wake(); // its new videos get their summaries
+    if (tier === 'discover') {
+      discover.scoreSource(source.id);
+    } else {
+      transcriber.wake(); // its new videos and episodes get their summaries
+      summarizer.wake();
+    }
     return c.json({ ok: true });
   });
 
@@ -266,7 +275,10 @@ export function createApp(deps: Deps): Hono {
   app.post('/api/items/:id{[0-9]+}/open', (c) => {
     const opened = store.opened(Number(c.req.param('id')));
     if (!opened) return c.json({ error: 'No such item' }, 404);
-    if (opened.asked) summarizer.wake();
+    if (opened.asked) {
+      transcriber.wake(); // an episode without a transcript
+      summarizer.wake();
+    }
     return c.json({ ok: true, ...opened });
   });
 
@@ -277,24 +289,22 @@ export function createApp(deps: Deps): Hono {
     return c.json({ ok: true });
   });
 
-  // Changes any of readerStyle, summaries (on: true) and summaryTemplate
-  // (the default template's id); all or none.
+  // Changes either or both of readerStyle and summaryTemplate (the default
+  // template's id); both or none.
   app.post('/api/settings', async (c) => {
     const body = await readJson(c);
-    if (!['readerStyle', 'summaries', 'summaryTemplate'].some((key) => key in body)) {
-      throw new ValidationError('Expected readerStyle, summaries or summaryTemplate');
+    if (!['readerStyle', 'summaryTemplate'].some((key) => key in body)) {
+      throw new ValidationError('Expected readerStyle or summaryTemplate');
     }
     if ('readerStyle' in body && !(READER_STYLES as readonly unknown[]).includes(body.readerStyle)) {
       throw new ValidationError(`readerStyle is one of: ${READER_STYLES.join(', ')}`);
     }
-    if ('summaries' in body && typeof body.summaries !== 'boolean') throw new ValidationError('summaries is true or false');
     if ('summaryTemplate' in body && !(isId(body.summaryTemplate) && store.template(body.summaryTemplate))) {
       throw new ValidationError('summaryTemplate is the id of a template');
     }
     if ('readerStyle' in body) store.setReaderStyle(body.readerStyle as string);
-    if ('summaries' in body) store.setSummaries(body.summaries as boolean);
     if ('summaryTemplate' in body) store.setDefaultTemplate(body.summaryTemplate as number);
-    if (body.summaries === true || 'summaryTemplate' in body) summarizer.wake();
+    if ('summaryTemplate' in body) summarizer.wake();
     return c.json({ ok: true });
   });
 
@@ -315,19 +325,30 @@ export function createApp(deps: Deps): Hono {
     return c.json({ ok: true });
   });
 
-  // Asks for a video's summary, with {template: id}, or the default template
-  // without one. It is made next.
+  // Asks for a video's or an episode's summary, with {template: id}, or the
+  // default template without one. It is made next; an episode without a
+  // transcript is transcribed first, also after that failed.
   app.post('/api/items/:id{[0-9]+}/summarize', async (c) => {
     const { template } = await readJson(c);
     if (template !== undefined && template !== null && !(isId(template) && store.template(template))) {
       throw new ValidationError('template is the id of a template');
     }
     if (summarizer.find() === null) return c.json({ error: 'Summaries need Claude Code, which Feed did not find' }, 409);
-    if (!store.askSummary(Number(c.req.param('id')), (template as number | undefined) ?? null)) {
-      return c.json({ error: 'This video has no transcript to summarize' }, 404);
+    const id = Number(c.req.param('id'));
+    const templateId = (template as number | undefined) ?? null;
+    if (store.askSummary(id, templateId)) {
+      summarizer.wake();
+      return c.json({ ok: true });
     }
-    summarizer.wake();
-    return c.json({ ok: true });
+    const item = store.item(id);
+    if (item?.kind === 'podcast' && !item.transcript) {
+      if (transcriber.find() === null) return c.json({ error: 'Transcripts of podcasts need uv, which Feed did not find' }, 409);
+      if (store.askTranscript(id, templateId)) {
+        transcriber.wake();
+        return c.json({ ok: true, transcribing: true });
+      }
+    }
+    return c.json({ error: 'This item has no transcript to summarize' }, 404);
   });
 
   // --- reactions and saving to knowledge
@@ -355,10 +376,15 @@ export function createApp(deps: Deps): Hono {
     const state = store.askSave(id, typeof note === 'string' ? oneLine(note) || null : null);
     if (state === null) return c.json({ error: 'No such item' }, 404);
     if (state === 'waiting') {
-      // A video without a summary gets one, also after its summary failed.
+      // A video or an episode without a summary gets one, also after its
+      // summary failed; an episode without a transcript gets one first,
+      // also after its transcription failed.
       const item = store.item(id);
-      if (item?.kind === 'video' && item.transcript && !item.summary && item.summary_state !== 'waiting' && store.askSummary(id, null)) {
+      const media = item?.kind === 'video' || item?.kind === 'podcast';
+      if (media && item.transcript && !item.summary && item.summary_state !== 'waiting' && store.askSummary(id, null)) {
         summarizer.wake();
+      } else if (item?.kind === 'podcast' && !item.transcript && item.summary_state === 'failed' && store.askTranscript(id, null)) {
+        transcriber.wake();
       }
       saver.wake();
     }
@@ -455,6 +481,7 @@ export function createApp(deps: Deps): Hono {
 
   app.post('/api/import', async (c) => {
     const result = await importData(store, syncer, await readJson(c));
+    transcriber.wake();
     summarizer.wake();
     deps.log(`import: ${result.sources.added} sources added, ${result.sources.skipped} skipped, ${result.sources.failed.length} failed; ${result.templates.added} templates added`);
     return c.json(result);

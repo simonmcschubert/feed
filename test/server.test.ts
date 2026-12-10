@@ -283,7 +283,7 @@ describe('sources and sync', () => {
     const { network } = await import('../src/fetch.ts');
     network.allowPrivate = true;
     const logs: string[] = [];
-    const running = await start({ port: 0, dataDir: path.join(dir, 'data'), dev: true, publicOrigin: null, owner: null, syncMinutes: 0.0005 as number, knowledgeDir: path.join(dir, 'knowledge'), knowledgeRemote: null, updates: false }, { log: (l) => logs.push(l), findClaude: () => null });
+    const running = await start({ port: 0, dataDir: path.join(dir, 'data'), dev: true, publicOrigin: null, owner: null, syncMinutes: 0.0005 as number, knowledgeDir: path.join(dir, 'knowledge'), knowledgeRemote: null, updates: false, whisperModel: 'tiny', whisperThreads: 1 }, { log: (l) => logs.push(l), findClaude: () => null, findUv: () => null });
     t.after(() => running.close());
     for (let i = 0; i < 100 && logs.filter((l) => l.startsWith('sync:')).length < 2; i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(logs.filter((l) => l.startsWith('sync:')).length >= 2, logs.join('\n'));
@@ -409,13 +409,13 @@ describe('videos: transcripts and summaries', () => {
       auto: false,
       paragraphs: [[1, 'Hello and welcome. Today: transcripts. They come from the captions.'], [50, 'That is all.']],
     });
-    assert.deepEqual([v.summary, v.summary_state], [null, null]);
+    assert.deepEqual([v.summary, v.summary_state], [null, 'waiting'], 'new in Following: summarized once Claude Code is there');
     const asked = JSON.parse(web.posted[0][1]);
     assert.deepEqual([asked.videoId, asked.context.client.clientName], ['abcdefghijk', 'ANDROID']);
     await feed.api('POST', '/api/sync');
     assert.equal(web.posted.length, 1);
     const { summaries } = await feed.api('GET', '/api/state');
-    assert.deepEqual([summaries.on, summaries.claude, summaries.waiting], [false, false, 0]);
+    assert.deepEqual([summaries.claude, summaries.waiting], [false, 1]);
   });
 
   test('captions that are not there yet are tried again for two days', async () => {
@@ -454,17 +454,14 @@ describe('videos: transcripts and summaries', () => {
     await assert.rejects(fetchTranscript('https://example.com/watch?v=abcdefghijk'), { message: 'Not a YouTube video' });
   });
 
-  test('summaries of new videos once they are on, by an isolated Claude Code with the server\'s account', async () => {
+  test('summaries of new videos by themselves, by an isolated Claude Code with the server\'s account', async () => {
     process.env.CLAUDE_CONFIG_DIR = '/home/someone/.claude_personal';
     try {
       const files = await withClaude();
       channel();
       await feed.api('POST', '/api/sync');
-      await feed.summarized();
-      assert.ok(!fs.existsSync(path.join(files, 'args')), 'not before they are on');
-      await feed.api('POST', '/api/settings', { summaries: true });
       const state = await feed.summarized();
-      assert.deepEqual([state.summaries.on, state.summaries.claude, state.summaries.error], [true, true, '']);
+      assert.deepEqual([state.summaries.claude, state.summaries.error, state.summaries.waiting], [true, '', 0]);
       const v = await video();
       assert.deepEqual([v.summary, v.summary_template, v.summary_state], ['A summary, from [0:12] on.', 'Briefing', 'ready']);
       const prompt = fs.readFileSync(path.join(files, 'prompt'), 'utf8');
@@ -515,7 +512,6 @@ describe('videos: transcripts and summaries', () => {
     fs.writeFileSync(path.join(files, 'fail'), '');
     channel();
     await feed.api('POST', '/api/sync');
-    await feed.api('POST', '/api/settings', { summaries: true });
     let state = await feed.summarized();
     assert.equal(state.summaries.error, 'Claude Code: Not logged in · Please run /login');
     const v = await video();
@@ -547,7 +543,6 @@ describe('videos: transcripts and summaries', () => {
     fs.writeFileSync(path.join(files, 'slow'), '');
     channel();
     await feed.api('POST', '/api/sync');
-    await feed.api('POST', '/api/settings', { summaries: true });
     const pidFile = path.join(files, 'pid');
     for (let i = 0; i < 200 && !(fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim()); i++) await new Promise((r) => setTimeout(r, 25));
     const pid = Number(fs.readFileSync(pidFile, 'utf8'));
@@ -593,7 +588,7 @@ describe('videos: transcripts and summaries', () => {
     }
     await feed.api('POST', '/api/templates/999', { name: 'x', prompt: 'y' }, 404);
     await feed.api('DELETE', '/api/templates/999', undefined, 404);
-    for (const body of [{}, { summaryTemplate: 999 }, { summaryTemplate: true }, { summaries: 'yes' }]) {
+    for (const body of [{}, { summaryTemplate: 999 }, { summaryTemplate: true }, { summaries: true }]) {
       await feed.api('POST', '/api/settings', body, 400);
     }
     for (const id of Object.values(names)) await feed.api('DELETE', `/api/templates/${id}`);
@@ -642,11 +637,10 @@ describe('import from omarchy-feed', () => {
     const first = await feed.api('POST', '/api/import', body);
     assert.deepEqual(first.sources, { added: 2, skipped: 0, failed: [{ url: `${web.url}/`, error: `No feed found at ${web.url}/` }] });
     assert.deepEqual(first.templates, { added: 1, replaced: 1, skipped: 0 });
-    assert.deepEqual(first.settings, { changed: ['readerStyle', 'summaries', 'summaryTemplate'], ignored: ['channel'] });
+    assert.deepEqual(first.settings, { changed: ['readerStyle', 'summaryTemplate'], ignored: ['summaries', 'channel'] }, 'summaries are always on now');
     const state = await feed.api('GET', '/api/state');
     assert.deepEqual(state.items.map((i: { title: string }) => i.title), ['Fifth', 'Fourth', 'Third'], 'as a source added in Settings');
     assert.equal(state.readerStyle, 'book');
-    assert.equal(state.summaries.on, true);
     assert.equal(state.templates.find((t: { id: number }) => t.id === state.summaries.template).name, 'Three bullets');
     assert.equal(state.templates.find((t: { name: string }) => t.name === 'Briefing').prompt, 'Changed elsewhere.', 'an unchanged built-in template takes the imported prompt');
 

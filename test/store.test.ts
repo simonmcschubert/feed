@@ -30,7 +30,7 @@ function article(content: string | null = null): number {
 test('the data directory is only for its owner, and the schema has a version', () => {
   assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
   assert.equal(fs.statSync(store.images).mode & 0o777, 0o700);
-  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 4);
+  assert.equal(store.query<{ user_version: number }>('PRAGMA user_version')[0].user_version, 5);
 });
 
 test('an article is downloaded, cleaned and saved with its images', () => {
@@ -152,17 +152,16 @@ test('a link added again: an article still downloading, a video in the automatic
   assert.ok(store.saveArticle(page, '<p>Clean</p>', {}, new Map()));
   assert.deepEqual([store.nextSummary()?.id, store.nextSummary()?.kind], [page, 'article']);
   store.articleSummaryAnswered(page, store.nextSummary()!.asked_at as number, 'Summary.', 'Briefing');
-  // A video waiting only because summaries are on is asked for, and stays
-  // waiting when they are switched off; an ask already there keeps its template.
+  // A video waiting only because it is new in Following is asked for, and
+  // stays waiting once read; an ask already there keeps its template.
   const video = store.addEntries(sourceId, [{ key: 'v', title: 'V', url: 'https://www.youtube.com/watch?v=abcdefghijk', published: null, kind: 'video', content: null }]);
   assert.equal(video, 1);
   const id = store.items().find((i) => i.kind === 'video')!.id as number;
   const transcript = { language: 'en', auto: false, paragraphs: [[0, 'Hello.']] as [number, string][] };
   store.transcriptFetched(id, transcript);
-  store.setSummaries(true);
   assert.equal(store.item(id)!.summary_state, 'waiting');
   assert.ok(store.askSummaryUnlessAsked(id));
-  store.setSummaries(false);
+  store.markRead([id], true);
   assert.equal(store.item(id)!.summary_state, 'waiting', 'asked for');
   const asked = store.query<{ asked_at: number; template_id: number | null }>('SELECT asked_at, template_id FROM videos WHERE item_id = ?', [id])[0];
   assert.ok(store.askSummary(id, 7));
@@ -176,28 +175,25 @@ test('a link added again: an article still downloading, a video in the automatic
   assert.equal(auto, 1);
   const other = store.items().find((i) => i.title === 'W')!.id as number;
   store.transcriptFetched(other, transcript);
-  store.setSummaries(true);
   const job = store.nextSummary()!;
   assert.deepEqual([job.id, job.asked_at], [other, null]);
   assert.ok(store.askSummaryUnlessAsked(other));
   store.summaryFailed(other, null, 'limit');
   assert.equal(store.item(other)!.summary_state, 'waiting');
-  store.setSummaries(false);
+  store.markRead([other], true);
   assert.equal(store.nextSummary()?.id, other, 'still asked for');
-  store.setSummaries(true);
+  store.markRead([other], false);
   store.run('UPDATE videos SET asked_at = NULL WHERE item_id = ?', [other]); // as before the ask
   const again = store.nextSummary()!;
   assert.equal(again.asked_at, null);
   assert.ok(store.askSummaryUnlessAsked(other));
   store.summaryMade(other, null, 'Automatic.', store.defaultTemplate()!);
-  store.setSummaries(false);
   assert.deepEqual([store.item(other)!.summary_state, store.nextSummary()], ['ready', null]);
   // Not when the default template changed meanwhile: the ask is for the new one.
   const third = store.addEntries(sourceId, [{ key: 'x', title: 'X', url: 'https://www.youtube.com/watch?v=ccccccccccc', published: null, kind: 'video', content: null }]);
   assert.equal(third, 1);
   const late = store.items().find((i) => i.title === 'X')!.id as number;
   store.transcriptFetched(late, transcript);
-  store.setSummaries(true);
   const started = store.nextSummary()!;
   const used = store.defaultTemplate()!;
   assert.deepEqual([started.id, started.asked_at], [late, null]);
