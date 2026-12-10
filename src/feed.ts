@@ -12,6 +12,7 @@ import { Saver } from './saver.ts';
 import { Store } from './store.ts';
 import { Summarizer, findClaude } from './summarizer.ts';
 import { Syncer } from './sync.ts';
+import { Updater } from './updater.ts';
 
 export interface Feed {
   port: number;
@@ -21,6 +22,7 @@ export interface Feed {
   summarizer: Summarizer;
   saver: Saver;
   discover: Discover;
+  updater: Updater;
   close(): Promise<void>;
 }
 
@@ -29,6 +31,8 @@ export interface StartOptions {
   appDir?: string;
   log?: (line: string) => void;
   syncOnStart?: boolean; // tests turn the syncs on a timer off
+  repoDir?: string; // the git checkout Feed runs from; tests name another
+  deploy?: string; // the script the Update button runs; tests name another
 }
 
 export const log = (line: string) => process.stderr.write(`${line}\n`);
@@ -45,6 +49,8 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     saver.wake(true); // failed saves are tried again once per sync
     discover.wake(true); // new Discover items are scored; today's list is made
   }, write);
+  const updater = new Updater({ enabled: config.updates, repoDir: options.repoDir, deploy: options.deploy, log: write });
+  await updater.start();
   let guard: Guard | null = null;
   const app = createApp({
     store,
@@ -53,6 +59,7 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     saver,
     discover,
     links: new Links(store, summarizer, write),
+    updater,
     guard: () => guard!,
     syncMinutes: config.syncMinutes,
     appDir: options.appDir,
@@ -83,12 +90,14 @@ export async function start(config: Config, options: StartOptions = {}): Promise
     summarizer,
     saver,
     discover,
+    updater,
     close() {
       closed ??= (async () => {
         syncer.stop();
         summarizer.close();
         saver.close();
         discover.close();
+        updater.close();
         await new Promise<void>((resolve) => {
           server.close(() => resolve());
           if ('closeAllConnections' in server) (server as unknown as { closeAllConnections(): void }).closeAllConnections();

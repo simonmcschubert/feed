@@ -16,6 +16,7 @@ import type { Saver } from './saver.ts';
 import { ADDED, DISCOVER_DAYS, KEEP_READ_DAYS, READER_STYLES, REACTIONS, TIERS, type Reaction, type Store, type Tier } from './store.ts';
 import { SUMMARY_MODEL, type Summarizer } from './summarizer.ts';
 import { sync, type Syncer } from './sync.ts';
+import type { Updater } from './updater.ts';
 
 export const APP_DIR = path.resolve(import.meta.dirname, '..', 'app');
 const MAX_BODY = 20 * 1024 * 1024;
@@ -50,6 +51,7 @@ export interface Deps {
   saver: Saver;
   discover: Discover;
   links: Links;
+  updater: Updater;
   guard: () => Guard;
   syncMinutes: number;
   appDir?: string;
@@ -86,7 +88,7 @@ export function shareMayAdd(method: string, header: (name: string) => string | u
 }
 
 export function createApp(deps: Deps): Hono {
-  const { store, syncer, summarizer, saver, discover, links } = deps;
+  const { store, syncer, summarizer, saver, discover, links, updater } = deps;
   const appDir = deps.appDir ?? APP_DIR;
   // The page as it was when the server started: a `git pull` changes the
   // files, not this server's code, and a page newer than its server may
@@ -424,6 +426,31 @@ export function createApp(deps: Deps): Hono {
       if (!(error instanceof ValidationError || error instanceof FetchError)) throw error;
       return page({ add: url, error: error.message });
     }
+  });
+
+  // --- updates (updater.ts)
+
+  // The version that runs, and what the last check found. A GET runs no git.
+  app.get('/api/update', (c) => c.json(updater.snapshot()));
+
+  // Fetches main and says what is new; only with updates on.
+  app.post('/api/update/check', async (c) => {
+    if (!updater.enabled) return c.json({ error: 'Updates from Feed are off on this server (FEED_UPDATES)' }, 409);
+    try {
+      await updater.check();
+    } catch {
+      // in the snapshot's error
+    }
+    return c.json(updater.snapshot());
+  });
+
+  // Update pressed: runs deploy/deploy when main has something new. It
+  // restarts the service, so this server stops; the page waits for the new
+  // version and reloads.
+  app.post('/api/update', async (c) => {
+    const refused = await updater.update();
+    if (refused) return c.json({ ...updater.snapshot(), error: refused }, 409);
+    return c.json({ ok: true, ...updater.snapshot() });
   });
 
   app.post('/api/import', async (c) => {

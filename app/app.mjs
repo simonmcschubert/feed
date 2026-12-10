@@ -54,6 +54,13 @@ const state = {
   // and a hint (a link shared from elsewhere, waiting for Enter).
   link: { adding: false, error: '', note: '' },
   status: '',
+  // Settings > Update (updater.ts): enabled (FEED_UPDATES on the server),
+  // running (the version: {sha, short, subject, at}), checking, checkedAt,
+  // behind (commits on main it does not run), changes ({short, subject}),
+  // blocked (why it cannot update now), updating, error, output (the end
+  // of a failed update's output).
+  update: { enabled: false, running: null, checking: false, checkedAt: null, behind: null, changes: [], blocked: '', updating: false, error: '', output: '' },
+  updateWait: '', // Update pressed: the page waits for the new version, and says so
 };
 
 const $ = (id) => document.getElementById(id);
@@ -796,6 +803,7 @@ function show(view) {
     scrollTo(0, 0);
   }
   if (view === 'feed') showDiscover();
+  if (view === 'settings') loadUpdate();
 }
 
 // --- rendering ------------------------------------------------------------------------
@@ -1358,12 +1366,147 @@ function renderSettings() {
       h('input', { type: 'checkbox', checked: state.openInApps, onchange: (e) => setOpenInApps(e.target.checked) }),
       h('span', {}, 'Open videos and X links in Omarchy apps on this device')),
     h('p', { class: 'muted small' }, 'On an Omarchy laptop set up with laptop/install, videos then play in the YouTube app and links to X open in the X app, in place of what the app showed. Other links, and all links with this off, open in a new browser tab. This is kept in this browser only.'),
+    h('h2', {}, 'Update'),
+    h('div', { id: 'update-settings' }, updateSettings()),
     h('h2', {}, 'Data'),
     h('p', {}, 'Saved on the server in ', h('code', {}, state.dataDir), `. Read items are deleted ${state.keepReadDays} days after they were marked read; Discover items not opened, reacted to or saved, ${state.discover.keepDays} days after they came.`),
     h('h2', {}, 'Keys'),
     h('table', { class: 'keys' }, KEYS.map(([key, what]) => h('tr', {}, h('td', {}, h('kbd', {}, key)), h('td', {}, what)))),
   ));
   if (!feedSources().length && !state.adding) input.focus();
+}
+
+// Settings > Update: the version that runs, what is new on main, and the
+// Update button, which runs deploy/deploy on the server.
+function updateSettings() {
+  const u = state.update;
+  const run = u.running;
+  const busy = Boolean(state.updateWait) || u.updating;
+  const n = u.behind ?? 0;
+  const checked = u.checkedAt ? `, checked ${new Date(u.checkedAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
+  const line = !u.enabled ? null
+    : busy ? h('p', {}, state.updateWait || 'Updating…', h('span', { class: 'muted' }, ' Feed restarts; this page reloads by itself once the new version runs.'))
+    : u.checking ? h('p', { class: 'muted' }, 'Looking for changes on main…')
+    : u.behind === 0 ? h('p', {}, `Up to date with main${checked}.`)
+    : n > 0 ? h('div', {},
+      h('p', {}, `${n} new ${n === 1 ? 'change' : 'changes'} on main${checked}:`),
+      h('ul', { class: 'changes' }, u.changes.map((c) => h('li', {}, h('code', {}, c.short), ' ', c.subject))),
+      n > u.changes.length ? h('p', { class: 'muted small' }, `and ${n - u.changes.length} more`) : null)
+    : null;
+  return h('div', { class: 'update' },
+    h('p', {}, run ? ['Running ', h('code', {}, run.short), ` · ${run.subject}`, h('span', { class: 'muted' }, ` · ${when(run.at, true)}`)] : 'Feed does not run from a git checkout here; its version is unknown.'),
+    line,
+    u.enabled && u.blocked && !busy ? h('p', { class: 'small bad' }, u.blocked) : null,
+    u.error && !busy ? h('p', { class: 'small bad' }, u.error) : null,
+    u.output && !busy ? h('details', { class: 'output' }, h('summary', { class: 'small' }, 'Its output'), h('pre', {}, u.output)) : null,
+    u.enabled ? h('div', { class: 'row' },
+      n > 0 && !u.blocked ? h('button', { class: 'primary', disabled: busy || u.checking, onclick: runUpdate }, busy ? 'Updating…' : 'Update') : null,
+      h('button', { disabled: busy || u.checking, onclick: checkUpdate }, u.checking ? 'Checking…' : 'Check again'))
+      : h('p', { class: 'muted small' }, 'The Update button is on only on the server run as its service (FEED_UPDATES=1). Here, update by hand: deploy/deploy.'),
+    u.enabled ? h('p', { class: 'muted small' }, 'Update runs deploy/deploy on the server: it pulls main, installs the packages and restarts Feed, which takes a few seconds.') : null,
+  );
+}
+
+function renderUpdateSettings() {
+  $('update-settings')?.replaceChildren(updateSettings());
+}
+
+// Settings opened: the version that runs, and whether main has something
+// new, looked up each time (a git fetch, a second or so), so a change just
+// merged shows. An update already running (pressed on another device, or
+// before a reload) is waited for.
+async function loadUpdate() {
+  try {
+    state.update = await api('GET', '/api/update');
+  } catch {
+    return; // api() says so
+  }
+  renderUpdateSettings();
+  if (state.update.updating) return void waitForUpdate(state.update.running?.sha);
+  if (state.update.enabled) await checkUpdate();
+}
+
+async function checkUpdate() {
+  if (state.update.checking) return;
+  state.update = { ...state.update, checking: true };
+  renderUpdateSettings();
+  try {
+    state.update = await api('POST', '/api/update/check');
+  } catch (error) {
+    state.update = { ...state.update, checking: false, error: error.message };
+  }
+  renderUpdateSettings();
+}
+
+// Update pressed: the server checks main once more, then runs the update.
+async function runUpdate() {
+  if (state.updateWait) return;
+  const from = state.update.running?.sha;
+  state.updateWait = 'Updating…';
+  renderUpdateSettings();
+  let started;
+  try {
+    started = await api('POST', '/api/update');
+  } catch (error) {
+    state.updateWait = '';
+    try {
+      state.update = await api('GET', '/api/update');
+    } catch {
+      // what it had
+    }
+    state.update.error = error.message;
+    renderUpdateSettings();
+    return;
+  }
+  state.update = started;
+  await waitForUpdate(from);
+}
+
+// Asks for the version every 2 s until a new one answers, then reloads the
+// page, which the new server serves; or shows why the update failed. While
+// Feed restarts, it does not answer.
+let waitingForUpdate = false;
+async function waitForUpdate(from) {
+  if (waitingForUpdate) return;
+  waitingForUpdate = true;
+  state.updateWait = 'Updating…';
+  renderUpdateSettings();
+  try {
+    const end = Date.now() + 10 * 60 * 1000;
+    while (Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      let now;
+      try {
+        const response = await fetch('/api/update', { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        now = await response.json();
+      } catch {
+        state.updateWait = 'Restarting…';
+        renderUpdateSettings();
+        continue;
+      }
+      if (now.running?.sha && now.running.sha !== from) {
+        try {
+          sessionStorage.setItem('feed.updated', now.running.short);
+        } catch {
+          // no toast after the reload
+        }
+        location.reload();
+        return;
+      }
+      if (!now.updating) {
+        state.update = now;
+        state.updateWait = '';
+        renderUpdateSettings();
+        return;
+      }
+    }
+    state.update.error = 'Feed did not come back with the new version within 10 minutes; its log: journalctl --user -u feed';
+  } finally {
+    waitingForUpdate = false;
+  }
+  state.updateWait = '';
+  renderUpdateSettings();
 }
 
 // A source's tier: Following or Discover.
@@ -1615,6 +1758,15 @@ $('sync').addEventListener('click', () => sync());
 // --- start ----------------------------------------------------------------------------
 
 state.openInApps = loadOpenInApps(storage());
+try {
+  const updated = sessionStorage.getItem('feed.updated');
+  if (updated) {
+    sessionStorage.removeItem('feed.updated');
+    toast(`Feed updated: now running ${updated}`, 5000);
+  }
+} catch {
+  // no toast
+}
 try {
   if (storage()?.getItem('feed.tab') === 'discover') state.tab = 'discover';
 } catch {

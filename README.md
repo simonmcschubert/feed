@@ -69,11 +69,25 @@ save. To check the access beforehand:
 GIT_TERMINAL_PROMPT=0 git ls-remote git@github.com:simonmcschubert/knowledge.git HEAD
 ```
 
-Update to the newest `main`:
+Update to the newest `main` with **Update** in Settings › Update, or by
+hand:
 
 ```bash
 ~/.local/share/feed/deploy/deploy   # git pull --ff-only, npm ci, restart
 ```
+
+Settings › Update shows the version that runs and, each time Settings
+opens or **Check again** is pressed, the commits on `main` it does not run
+yet. **Update** runs the same `deploy/deploy` on the server:
+it restarts the service, and the page reloads by itself once the new
+version answers. A deploy that fails before the restart (`git pull`,
+`npm ci`) leaves the old version running, and Settings shows its error and
+output. The button is there only with `FEED_UPDATES=1`, which
+[`deploy/feed.service`](deploy/feed.service) sets, so a development server
+never pulls its checkout; it is not offered when the checkout on the server
+has local changes or commits that are not on `main`. `FEED_UNIT` names
+another service for `deploy/deploy` to restart (default `feed`), for a test
+copy of Feed.
 
 ## Set up the laptop
 
@@ -154,7 +168,8 @@ keeps its database, so the import still works afterwards.
   Modern sans (Inter), Book serif (Literata) and System sans (Noto Sans).
   Feed brings the first three fonts with it. On a dark background their
   text is set a little lighter, because light text on dark looks bolder.
-  **Auto-save**, per source, saves each new item of it.
+  **Auto-save**, per source, saves each new item of it. **Update** brings
+  Feed to the newest `main` (see [Set up minis-1](#set-up-minis-1)).
 
 Feed follows the device's light or dark mode: Tokyo Night, Omarchy's default
 theme, when dark, and a light palette after it otherwise. On a phone, the
@@ -533,6 +548,11 @@ not started by a website: `Sec-Fetch-Site` `none` (the share menu, the
 address bar) or `same-origin`, for a page load that is not a prefetch.
 Otherwise it only puts the link in the field, for `Enter` to add.
 
+**Update** (`POST /api/update`) is a change too, and takes nothing from the
+request: it runs the checkout's own `deploy/deploy`, only when `main` on
+GitHub has commits the server does not run, so it can only bring Feed to
+what is on `main`.
+
 The page may load only its own scripts, styles, fonts and images (Content
 Security Policy). Feeds, articles and added links may only point the server
 at public addresses, not at the local network or the tailnet. Saved articles keep
@@ -588,7 +608,7 @@ as one argument, never through a shell.
 ```text
 src/
 ├── server.ts       # entry point: options, start, stop on SIGTERM
-├── config.ts       # --port, --data, --public-origin, --owner, --sync-every, --dev
+├── config.ts       # --port, --data, --public-origin, --owner, --sync-every, --updates, --dev
 ├── feed.ts         # starts the store, syncer, summarizer, saver, Discover and HTTP server
 ├── app.ts          # page, API, images; the guard and the CSP (Hono)
 ├── guard.ts        # host, Tailscale login, origin
@@ -603,6 +623,7 @@ src/
 ├── discover.ts     # Discover: scoring, the profile's draft and suggestions
 ├── knowledge.ts    # the knowledge repo's file format; article HTML to Markdown
 ├── process.ts      # runs claude and git, with a time limit, never through a shell
+├── updater.ts      # Settings › Update: the version, git fetch, deploy/deploy
 ├── importer.ts     # POST /api/import
 ├── store.ts        # SQLite (node:sqlite)
 └── limit.ts
