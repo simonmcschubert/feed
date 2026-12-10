@@ -16,7 +16,7 @@ export const MAX_ATTEMPTS = 3; // downloads of a page, or summaries of a video, 
 export const FULL_TEXT_CHARS = 1000; // feed content at least this long is used as the article
 export const MAX_TRANSCRIPTS = 30; // transcripts fetched per sync, newest videos first
 export const TRANSCRIPT_DAYS = 2; // captions can come hours after the upload: tried this long
-export const SUMMARY_DAYS = 7; // with summaries on, unread videos added this recently get one
+export const SUMMARY_DAYS = 7; // unread videos and episodes in Following added this recently get one by themselves
 
 // Discover (discover.ts): sources are Following (every item shown) or
 // Discover (a pool, of which the best of each day are shown).
@@ -194,6 +194,26 @@ UPDATE reactions SET revision = r.n FROM (SELECT item_id, ROW_NUMBER() OVER (ORD
   WHERE r.item_id = reactions.item_id;
 INSERT INTO settings (key, value) SELECT 'reaction_revision', CAST(COUNT(*) AS TEXT) FROM reactions;
 `,
+  `
+-- Podcasts: a source of kind podcast is a feed whose items carry audio. Its
+-- episodes are items of kind podcast in the state video, as videos are: no
+-- article; the transcript and summary in videos. The transcript comes from
+-- the podcast's own (podcast:transcript) or from Whisper on this server
+-- (transcriber.ts).
+CREATE TABLE episodes (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  audio_url TEXT NOT NULL,     -- the enclosure, played in the reader and transcribed
+  audio_type TEXT,
+  duration INTEGER,            -- seconds, as the feed says (itunes:duration)
+  transcript_url TEXT,         -- the podcast's own transcript, tried once before Whisper
+  transcript_type TEXT,
+  transcribe_tries INTEGER NOT NULL DEFAULT 0,  -- failed transcriptions since it was last asked for
+  transcribe_error TEXT
+);
+-- Summaries are no longer switched on: new videos and episodes in Following
+-- always get one.
+DELETE FROM settings WHERE key = 'summaries';
+`,
 ];
 
 export const ADDED = 'added'; // the kind of the built-in source of links added by hand
@@ -319,6 +339,8 @@ export interface SaveJob {
   transcript: Transcript | null;
   transcript_error: string | null;
   first_failed: number | null;
+  transcribe_tries: number | null; // an episode's (null: not an episode)
+  transcribe_error: string | null;
   summary: string | null;
   summary_template: string | null;
   summary_state: string | null; // a video's: waiting | ready | failed | NULL
@@ -347,6 +369,7 @@ export interface Template {
 
 export interface VideoToSummarize {
   id: number;
+  item_kind?: string; // video | podcast
   title: string;
   published: number | null;
   channel: string;
@@ -478,16 +501,6 @@ export class Store {
     this.setSetting('reader_style', style);
   }
 
-  /** Whether new videos get a summary by themselves (Settings > Summaries);
-   * off until turned on, as it sends their transcripts out. */
-  summariesOn(): boolean {
-    return this.setting('summaries') === 'on';
-  }
-
-  setSummaries(on: boolean): void {
-    this.setSetting('summaries', on ? 'on' : 'off');
-  }
-
   // --- templates: what a summary is to say. Summaries made by themselves
   // follow the default one; the reader can ask for any.
 
@@ -588,7 +601,7 @@ export class Store {
         let raw: string | null = null;
         let rawIsPage: number | null = null;
         if (first && index >= FIRST_SYNC_ITEMS) state = 'seen';
-        else if (entry.kind === 'video') state = 'video';
+        else if (entry.kind === 'video' || entry.kind === 'podcast') state = 'video';
         else if (entry.content && cleanText(entry.content).length >= FULL_TEXT_CHARS) [state, raw, rawIsPage] = ['clean', entry.content, 0];
         else state = 'fetch';
         // What the feed says about an item whose text comes later (a
@@ -600,6 +613,13 @@ export class Store {
           'INSERT INTO items (source_id, key, kind, state, title, url, published, added_at, raw, raw_is_page, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [sourceId, entry.key, entry.kind, state, entry.title || entry.url, entry.url, entry.published, clock.now(), raw, rawIsPage, description],
         );
+        if (entry.kind === 'podcast' && entry.audio) {
+          const a = entry.audio;
+          this.run(
+            'INSERT INTO episodes (item_id, audio_url, audio_type, duration, transcript_url, transcript_type) VALUES (?, ?, ?, ?, ?, ?)',
+            [id, a.url, a.type, a.duration, a.transcript_url, a.transcript_type],
+          );
+        }
         if (state === 'seen') return;
         added++;
         // Auto-save: each new item, once it has its summary (saver.ts).
@@ -610,33 +630,51 @@ export class Store {
     });
   }
 
-  // --- items: an entry is stored as seen (never shown), video, or as an
-  // article that goes fetch -> clean -> ready; fetch and clean may end in
-  // failed. Read items go back to seen after KEEP_READ_DAYS, so they never
-  // return.
+  // --- items: an entry is stored as seen (never shown), video (a video or
+  // a podcast episode), or as an article that goes fetch -> clean -> ready;
+  // fetch and clean may end in failed. Read items go back to seen after
+  // KEEP_READ_DAYS, so they never return.
 
-  // A video waits for a summary when it has a transcript and has not failed
-  // MAX_ATTEMPTS times since: when the reader asked for one, or with
-  // summaries on, when it is new (unread, added in the last SUMMARY_DAYS),
-  // has none and is not from a Discover source (those are summarized when
-  // opened or saved). In SQL over items i and videos v, with waiting().
+  // New in Following: unread, added in the last SUMMARY_DAYS, not from a
+  // Discover source (those are summarized when opened or saved). Such videos
+  // and episodes get a summary by themselves. Over items i, with waiting().
+  static NEW_IN_FOLLOWING =
+    "(i.read_at IS NULL AND i.added_at > :since AND i.source_id NOT IN (SELECT id FROM sources WHERE tier = 'discover'))";
+  // A video or an episode waits for a summary when it has a transcript and
+  // has not failed MAX_ATTEMPTS times since: when the reader asked for one,
+  // or when it is new in Following and has none. Over items i and videos v.
   static WAITING =
     '(v.transcript IS NOT NULL AND v.tries < :tries AND (v.asked_at IS NOT NULL' +
-    ' OR (:auto AND v.summary IS NULL AND i.read_at IS NULL AND i.added_at > :since' +
-    " AND i.source_id NOT IN (SELECT id FROM sources WHERE tier = 'discover'))))";
-  // Where an item's summary is: waiting, ready, failed, or NULL (none). A
-  // video's, over videos v; an article's (asked for when it was added, or
-  // made to save it), over article_asks k and article_summaries a.
+    ` OR (v.summary IS NULL AND ${Store.NEW_IN_FOLLOWING})))`;
+  // A podcast episode without a transcript needs one when a summary is
+  // asked for, or it is new in Following. Over items i and videos v.
+  static WANTS_TRANSCRIPT =
+    `(i.kind = 'podcast' AND v.transcript IS NULL AND (v.asked_at IS NOT NULL OR ${Store.NEW_IN_FOLLOWING}))`;
+  // An episode Whisper is to transcribe (transcriber.ts): one that needs a
+  // transcript, has not failed MAX_ATTEMPTS times since it was last asked
+  // for, and has no transcript of its own, or that one failed. Over items i,
+  // videos v and episodes e.
+  static TO_TRANSCRIBE =
+    `(i.state = 'video' AND e.item_id IS NOT NULL AND ${Store.WANTS_TRANSCRIPT} AND e.transcribe_tries < :tries` +
+    ' AND (e.transcript_url IS NULL OR v.first_failed IS NOT NULL))';
+  // Where an item's summary is: waiting, ready, failed, or NULL (none). An
+  // episode without a transcript: waiting while it needs one, failed when
+  // Whisper failed. A video's or an episode's, over videos v; an article's
+  // (asked for when it was added, or made to save it), over article_asks k
+  // and article_summaries a.
   static SUMMARY_STATE =
-    `CASE WHEN v.item_id IS NOT NULL THEN CASE WHEN ${Store.WAITING} THEN 'waiting'` +
+    "CASE WHEN i.kind = 'podcast' AND e.item_id IS NOT NULL AND v.transcript IS NULL THEN" +
+    ` CASE WHEN e.transcribe_tries >= :tries THEN 'failed' WHEN ${Store.WANTS_TRANSCRIPT} THEN 'waiting' END` +
+    ` WHEN v.item_id IS NOT NULL THEN CASE WHEN ${Store.WAITING} THEN 'waiting'` +
     " WHEN v.tries >= :tries THEN 'failed' WHEN v.summary IS NOT NULL THEN 'ready' END" +
     " WHEN k.item_id IS NOT NULL THEN CASE WHEN k.tries < :tries THEN 'waiting' ELSE 'failed' END" +
     " WHEN a.item_id IS NOT NULL THEN 'ready' END AS summary_state";
   static SUMMARY_JOINS =
-    ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id LEFT JOIN article_asks k ON k.item_id = i.id';
+    ' LEFT JOIN videos v ON v.item_id = i.id LEFT JOIN article_summaries a ON a.item_id = i.id LEFT JOIN article_asks k ON k.item_id = i.id' +
+    ' LEFT JOIN episodes e ON e.item_id = i.id';
 
   private waiting(): Record<string, SQLInputValue> {
-    return { tries: MAX_ATTEMPTS, auto: this.summariesOn() ? 1 : 0, since: clock.now() - SUMMARY_DAYS * 86400 };
+    return { tries: MAX_ATTEMPTS, since: clock.now() - SUMMARY_DAYS * 86400 };
   }
 
   // An item's reaction and save, over reactions r and saves s.
@@ -647,7 +685,8 @@ export class Store {
 
   // An item as a list shows it, over items i and sources so.
   static LIST_FIELDS =
-    'i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error, i.source_name, i.opened_at,' +
+    'i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.error, i.source_name, i.opened_at, e.duration,' +
+    ' v.transcript IS NOT NULL AS transcribed,' +
     ` ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}`;
 
   /** The items of Following (the Following sources and Added), newest
@@ -668,7 +707,7 @@ export class Store {
     const rows = this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.source_name,' +
         ' i.error, i.content, i.removed, i.opened_at, i.score, i.reason, (SELECT tier FROM sources WHERE id = i.source_id) AS tier,' +
-        ' v.transcript, v.transcript_error,' +
+        ' v.transcript, v.transcript_error, e.audio_url, e.audio_type, e.duration, e.transcribe_error, i.description,' +
         ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
         ` COALESCE(v.summary_error, k.error) AS summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
         ` FROM items i${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
@@ -759,13 +798,17 @@ export class Store {
   // --- videos: the transcript comes during a sync, the summary afterwards
   // from Claude Code (summarizer.ts).
 
-  /** Videos without a transcript, newest first. Each sync tries again for
-   * TRANSCRIPT_DAYS, as YouTube adds captions after the upload. */
-  transcriptsToFetch(): { id: number; url: string }[] {
+  /** Videos without a transcript, and episodes whose podcast has its own,
+   * newest first. Each sync tries a video again for TRANSCRIPT_DAYS, as
+   * YouTube adds captions after the upload; an episode's own transcript is
+   * tried once, then Whisper makes one (transcriber.ts). */
+  transcriptsToFetch(): { id: number; kind: string; url: string; transcript_url: string | null; transcript_type: string | null }[] {
     return this.query(
-      'SELECT i.id, i.url FROM items i LEFT JOIN videos v ON v.item_id = i.id' +
-        " WHERE i.kind = 'video' AND i.state = 'video' AND v.transcript IS NULL" +
-        ' AND (v.first_failed IS NULL OR v.first_failed > ?)' +
+      'SELECT i.id, i.kind, i.url, e.transcript_url, e.transcript_type FROM items i LEFT JOIN videos v ON v.item_id = i.id' +
+        ' LEFT JOIN episodes e ON e.item_id = i.id' +
+        " WHERE i.state = 'video' AND v.transcript IS NULL" +
+        " AND ((i.kind = 'video' AND (v.first_failed IS NULL OR v.first_failed > ?))" +
+        "   OR (i.kind = 'podcast' AND e.transcript_url IS NOT NULL AND v.first_failed IS NULL))" +
         ' ORDER BY COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT ?',
       [clock.now() - TRANSCRIPT_DAYS * 86400, MAX_TRANSCRIPTS],
     );
@@ -799,12 +842,73 @@ export class Store {
     );
   }
 
+  // --- episodes: Whisper transcribes those without a transcript of their
+  // own, one at a time (transcriber.ts); the summary follows as a video's.
+
+  /** The episode to transcribe next, but those in `skip` (failed in this
+   * round): asked for first, the last asked first, then the newest. */
+  nextTranscription(skip: number[] = []): { id: number; title: string; audio_url: string; duration: number | null; asked_at: number | null } | null {
+    const ids = skip.filter((id) => Number.isInteger(id));
+    return this.query<{ id: number; title: string; audio_url: string; duration: number | null; asked_at: number | null }>(
+      'SELECT i.id, i.title, e.audio_url, e.duration, v.asked_at FROM items i JOIN episodes e ON e.item_id = i.id' +
+        ` LEFT JOIN videos v ON v.item_id = i.id WHERE ${Store.TO_TRANSCRIBE}${ids.length ? ` AND i.id NOT IN (${ids.join(', ')})` : ''}` +
+        ' ORDER BY v.asked_at IS NULL, v.asked_at DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT 1',
+      this.waiting(),
+    )[0] ?? null;
+  }
+
+  waitingTranscriptions(): number {
+    return Number(this.query<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM items i JOIN episodes e ON e.item_id = i.id LEFT JOIN videos v ON v.item_id = i.id' +
+        ` WHERE ${Store.TO_TRANSCRIBE}`,
+      this.waiting(),
+    )[0].n);
+  }
+
+  /** Keeps the transcript Whisper made, unless the episode has one by now. */
+  transcribed(id: number, transcript: Transcript): void {
+    this.transaction(() => {
+      this.run(
+        "INSERT INTO videos (item_id, transcript) SELECT id, ? FROM items WHERE id = ? AND state = 'video'" +
+          ' ON CONFLICT (item_id) DO UPDATE SET transcript = excluded.transcript, transcript_error = NULL WHERE videos.transcript IS NULL',
+        [JSON.stringify(transcript), id],
+      );
+      this.run('UPDATE episodes SET transcribe_error = NULL WHERE item_id = ?', [id]);
+    });
+  }
+
+  /** Counts a failed transcription; after MAX_ATTEMPTS the episode waits
+   * no more, until it is asked for again. `final`: no use trying again. */
+  transcriptionFailed(id: number, error: string, final = false): void {
+    this.run(
+      'UPDATE episodes SET transcribe_error = ?, transcribe_tries = CASE WHEN ? THEN MAX(transcribe_tries, ?) ELSE transcribe_tries + 1 END WHERE item_id = ?',
+      [error, final ? 1 : 0, MAX_ATTEMPTS, id],
+    );
+  }
+
+  /** Asks for an episode's summary (template null: the default) when it has
+   * no transcript yet: Whisper transcribes it first, also after it failed.
+   * False for anything else. */
+  askTranscript(id: number, templateId: number | null): boolean {
+    return this.transaction(() => {
+      const asked = this.run(
+        'INSERT INTO videos (item_id, asked_at, template_id) SELECT i.id, ?, ? FROM items i JOIN episodes e ON e.item_id = i.id' +
+          " WHERE i.id = ? AND i.state = 'video' AND i.kind = 'podcast'" +
+          ' ON CONFLICT (item_id) DO UPDATE SET asked_at = excluded.asked_at, template_id = excluded.template_id, tries = 0, summary_error = NULL' +
+          ' WHERE videos.transcript IS NULL',
+        [askStamp(), templateId, id],
+      ).changes > 0;
+      if (asked) this.run('UPDATE episodes SET transcribe_tries = 0, transcribe_error = NULL WHERE item_id = ?', [id]);
+      return asked;
+    });
+  }
+
   /** The item to summarize next, with what the summary needs: those asked
    * for (in the reader, or by adding a link) first, the last asked first,
    * then the newest videos. */
   nextSummary(): SummaryJob | null {
     const videos = this.query<Omit<VideoToSummarize, 'transcript'> & { transcript: string }>(
-      'SELECT i.id, i.title, i.published, COALESCE(i.source_name, s.title) AS channel, v.transcript, v.asked_at, v.template_id' +
+      'SELECT i.id, i.kind AS item_kind, i.title, i.published, COALESCE(i.source_name, s.title) AS channel, v.transcript, v.asked_at, v.template_id' +
         ' FROM items i JOIN videos v ON v.item_id = i.id JOIN sources s ON s.id = i.source_id' +
         ` WHERE i.state = 'video' AND ${Store.WAITING}` +
         ' ORDER BY v.asked_at IS NULL, v.asked_at DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC LIMIT 1',
@@ -999,7 +1103,7 @@ export class Store {
   saveJob(id: number): SaveJob | null {
     const rows = this.query<Record<string, unknown>>(
       'SELECT i.id, i.kind, i.state, i.title, i.url, i.published, i.added_at, COALESCE(i.source_name, so.title) AS source, i.content,' +
-        ' v.transcript, v.transcript_error, v.first_failed, COALESCE(v.summary, a.summary) AS summary,' +
+        ' v.transcript, v.transcript_error, v.first_failed, e.transcribe_tries, e.transcribe_error, COALESCE(v.summary, a.summary) AS summary,' +
         ` COALESCE(v.summary_template, a.template) AS summary_template, ${Store.SUMMARY_STATE}, COALESCE(v.summary_error, k.error) AS summary_error,` +
         ' s.state AS save_state, s.auto, s.note, s.attempts, s.asked_at, s.saved_on, s.topic, s.tags, s.path' +
         ` FROM saves s JOIN items i ON i.id = s.item_id JOIN sources so ON so.id = i.source_id${Store.SUMMARY_JOINS}` +
@@ -1143,7 +1247,7 @@ export class Store {
     this.transaction(() => {
       for (const id of ids) {
         this.run("UPDATE items SET state = 'seen', raw = NULL, content = NULL, removed = NULL, description = NULL WHERE id = ?", [id]);
-        for (const table of ['videos', 'saves', 'article_summaries', 'article_asks', 'discover_picks']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
+        for (const table of ['videos', 'episodes', 'saves', 'article_summaries', 'article_asks', 'discover_picks']) this.run(`DELETE FROM ${table} WHERE item_id = ?`, [id]);
       }
     });
     for (const id of ids) this.removeImages(id);
@@ -1173,7 +1277,7 @@ export class Store {
       this.run('UPDATE items SET opened_at = ? WHERE id = ? AND opened_at IS NULL', [clock.now(), id]);
       const [item] = rows;
       if (item.tier !== 'discover' || item.summary) return { asked: false };
-      if (item.kind === 'video') return { asked: this.askSummaryUnlessAsked(id) };
+      if (item.kind === 'video' || item.kind === 'podcast') return { asked: this.askSummaryUnlessAsked(id) };
       return { asked: item.summary_state !== 'waiting' && this.askArticleSummary(id, null) };
     });
   }
@@ -1230,7 +1334,7 @@ export class Store {
       const candidates = this.query<Candidate>(
         'SELECT i.id, i.source_id, i.score, i.fits_profile FROM items i JOIN sources so ON so.id = i.source_id' +
           " WHERE so.tier = 'discover' AND i.state != 'seen' AND i.score IS NOT NULL AND i.added_at > ? AND i.read_at IS NULL" +
-          " AND (i.kind = 'video' OR i.state = 'ready') AND i.id NOT IN (SELECT item_id FROM reactions)" +
+          " AND (i.state = 'video' OR i.state = 'ready') AND i.id NOT IN (SELECT item_id FROM reactions)" +
           ' AND i.id NOT IN (SELECT item_id FROM saves) AND i.id NOT IN (SELECT item_id FROM discover_picks)' +
           ' ORDER BY i.score DESC, COALESCE(i.published, i.added_at) DESC, i.id DESC',
         [clock.now() - DISCOVER_DAYS * 86400],

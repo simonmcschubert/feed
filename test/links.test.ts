@@ -189,14 +189,13 @@ describe('adding links', () => {
     assert.equal((await feed.api('GET', '/api/state')).sources.filter((s: { kind: string }) => s.kind === 'added').length, 1, 'once');
   });
 
-  test('a video: title, channel, date and transcript at once, and a summary right away with summaries off', async () => {
+  test('a video: title, channel, date and transcript at once, and a summary right away', async () => {
     substack();
     await feed.api('POST', '/api/sources', { url: `${web.url}/blog/` });
     video();
     const added = await add(`https://youtu.be/${ID}?si=Xy12&t=42`);
     assert.deepEqual([added.existing, added.kind, added.title], [false, 'video', 'A talk with captions']);
     const state = await feed.summarized();
-    assert.equal(state.summaries.on, false);
     assert.equal(state.items[0].id, added.id, 'on top: sorted by when it was added, not published');
     assert.equal(state.items[0].source_name, 'Some Speaker');
     const v = await item(added.id);
@@ -353,10 +352,16 @@ describe('adding links', () => {
     video();
     web.pages.set('/videos.xml', [200, 'application/atom+xml', VIDEO_FEED]);
     feed.feed.store.addSource({ kind: 'youtube', platform: 'youtube', site: 'youtube.com', title: 'Some Channel', url: 'https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA', fetch_url: `${web.url}/videos.xml` });
+    // Synced while Claude Code was not there, and read: no summary by itself.
+    const claude = feed.claude;
+    feed.claude = null;
     await feed.api('POST', '/api/sync');
     await feed.summarized();
+    const [synced] = await feed.items();
+    await feed.api('POST', `/api/items/${synced.id}/read`, { read: true });
+    feed.claude = claude;
     const [channelVideo] = await feed.items();
-    assert.deepEqual([channelVideo.summary_state, calls()], [null, []], 'summaries are off');
+    assert.deepEqual([channelVideo.summary_state, calls()], [null, []], 'read');
     const added = await add(`https://youtu.be/${ID}`);
     assert.deepEqual([added.id, added.existing], [channelVideo.id, true]);
     await feed.summarized();
@@ -379,7 +384,7 @@ describe('adding links', () => {
     assert.deepEqual([v.transcript_error, v.summary], [null, 'A summary, from [0:12] on.']);
   });
 
-  test('a video in a followed channel added before it has captions: summarized when a sync finds them, with summaries off', async () => {
+  test('a video in a followed channel added before it has captions: summarized when a sync finds them', async () => {
     video({ captions: false });
     web.pages.set('/videos.xml', [200, 'application/atom+xml', VIDEO_FEED]);
     feed.feed.store.addSource({ kind: 'youtube', platform: 'youtube', site: 'youtube.com', title: 'Some Channel', url: 'https://www.youtube.com/channel/UCbRP3c757lWg9M-U7TyEkXA', fetch_url: `${web.url}/videos.xml` });
@@ -393,7 +398,6 @@ describe('adding links', () => {
     await feed.summarized();
     const v = await item(channelVideo.id);
     assert.deepEqual([v.summary_state, v.summary], ['ready', 'A summary, from [0:12] on.']);
-    assert.equal((await feed.api('GET', '/api/state')).summaries.on, false);
   });
 
   test('the same link twice at once is added once', async () => {

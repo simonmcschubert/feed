@@ -62,8 +62,6 @@ export async function importData(store: Store, syncer: Syncer, body: Record<stri
   for (const [key, value] of Object.entries(settings)) {
     if (key === 'readerStyle' && typeof value === 'string' && (READER_STYLES as readonly string[]).includes(value)) {
       store.setReaderStyle(value);
-    } else if (key === 'summaries' && typeof value === 'boolean') {
-      store.setSummaries(value);
     } else if (key === 'summaryTemplate' && typeof value === 'string' && store.templates().some((t) => t.name === value)) {
       store.setDefaultTemplate(store.templates().find((t) => t.name === value)!.id);
     } else {

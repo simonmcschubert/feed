@@ -205,6 +205,53 @@ export function fakeClaude(dir: string, answer = 'A summary, from [0:12] on.'): 
   return bin;
 }
 
+// Stands in for uv running whisper/transcribe.py: answers as the script
+// does, with the segments in the file segments next to it (JSON), and
+// writes its arguments to uv-args and calls to uv-calls. With uv-fail it
+// fails as Whisper does; with uv-hold it waits while that file is there.
+const FAKE_UV = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const dir = path.dirname(fs.realpathSync(process.argv[1]));
+const file = (name) => path.join(dir, name);
+const args = process.argv.slice(2);
+fs.writeFileSync(file('uv-args'), args.join('\\n') + '\\n');
+const audio = args.at(-1);
+fs.appendFileSync(file('uv-calls'), fs.readFileSync(audio, 'utf8') + '\\n');
+const answer = () => {
+  if (fs.existsSync(file('uv-fail'))) {
+    process.stderr.write('progress 10 100\\nRuntimeError: Whisper broke\\n');
+    process.exit(1);
+  }
+  process.stderr.write('progress 50 100\\nprogress 100 100\\n');
+  const segments = fs.existsSync(file('segments')) ? JSON.parse(fs.readFileSync(file('segments'), 'utf8'))
+    : [[0.5, 'Welcome to the show.'], [12, 'Today: podcasts.'], [40.2, 'That is all.']];
+  process.stdout.write(JSON.stringify({ language: 'en', duration: 60, segments }));
+};
+const held = () => (fs.existsSync(file('uv-hold')) ? setTimeout(held, 20) : answer());
+held();
+`;
+
+export function fakeUv(dir: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const bin = path.join(dir, 'uv');
+  fs.writeFileSync(bin, FAKE_UV, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type": "commonjs"}');
+  return bin;
+}
+
+/** A podcast's RSS feed: [title, slug, date, transcript (or none)]; each
+ * episode's audio is at {web}/audio/<slug>.mp3. */
+export function podcastRss(items: [string, string, string, string?][], title = 'Some Podcast'): string {
+  const entries = items.map(([t, slug, date, transcript]) =>
+    `<item><title>${t}</title><link>{web}/episodes/${slug}</link><guid isPermaLink="false">ep-${slug}</guid>` +
+    `<pubDate>${date}</pubDate><description><![CDATA[<p>Show notes of ${t}.</p>]]></description>` +
+    `<enclosure url="{web}/audio/${slug}.mp3" length="1234" type="audio/mpeg"/><itunes:duration>58:30</itunes:duration>` +
+    (transcript ? `<podcast:transcript url="{web}/transcripts/${slug}.vtt" type="text/vtt"/>` : '') + '</item>').join('');
+  return '<?xml version="1.0"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">' +
+    `<channel><title>${title}</title><link>{web}/</link>${entries}</channel></rss>`;
+}
+
 export function tempDir(t: { after: (fn: () => void) => void }): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -257,23 +304,26 @@ export class TestFeed {
   logs: string[] = [];
   dir: string;
   claude: string | null = null;
+  uv: string | null = null; // a stand-in for uv (fakeUv), else no Whisper
   knowledgeRemote: string | null = null;
 
   constructor(dir: string) {
     this.dir = dir;
   }
 
-  async start(options: { claude?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string; knowledgeRemote?: string | null; updates?: boolean; repoDir?: string; deploy?: string } = {}): Promise<this> {
+  async start(options: { claude?: string | null; uv?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string; knowledgeRemote?: string | null; updates?: boolean; repoDir?: string; deploy?: string } = {}): Promise<this> {
     network.allowPrivate = true;
     if (options.claude !== undefined) this.claude = options.claude;
+    if (options.uv !== undefined) this.uv = options.uv;
     if (options.knowledgeRemote !== undefined) this.knowledgeRemote = options.knowledgeRemote;
     this.feed = await start(
       {
         port: 0, dataDir: path.join(this.dir, 'data'), dev: options.dev ?? true, publicOrigin: options.publicOrigin ?? null,
         owner: options.owner ?? null, syncMinutes: 0, knowledgeDir: path.join(this.dir, 'knowledge'), knowledgeRemote: this.knowledgeRemote,
         updates: options.updates ?? false,
+        whisperModel: 'tiny', whisperThreads: 1,
       },
-      { findClaude: () => this.claude, log: (line) => this.logs.push(line), syncOnStart: false, appDir: options.appDir, repoDir: options.repoDir, deploy: options.deploy },
+      { findClaude: () => this.claude, findUv: () => this.uv, log: (line) => this.logs.push(line), syncOnStart: false, appDir: options.appDir, repoDir: options.repoDir, deploy: options.deploy },
     );
     return this;
   }
@@ -297,16 +347,21 @@ export class TestFeed {
     return (await this.api('GET', '/api/state')).items;
   }
 
-  /** The state once the summaries asked for are made, or have failed. */
+  /** The state once the summaries asked for are made, or have failed
+   * (after the transcripts they wait for). */
   async summarized(): Promise<any> {
-    await this.feed.summarizer.idle();
+    for (let i = 0; i < 10 && (this.feed.transcriber.running || this.feed.summarizer.running); i++) {
+      await this.feed.transcriber.idle();
+      await this.feed.summarizer.idle();
+    }
     return this.api('GET', '/api/state');
   }
 
   /** The state once the saves that can be made now are made, or have
    * failed, with the summaries they wait for. */
   async saved(): Promise<any> {
-    for (let i = 0; i < 10 && (this.feed.summarizer.running || this.feed.saver.running); i++) {
+    for (let i = 0; i < 10 && (this.feed.transcriber.running || this.feed.summarizer.running || this.feed.saver.running); i++) {
+      await this.feed.transcriber.idle();
       await this.feed.summarizer.idle();
       await this.feed.saver.idle();
     }

@@ -18,8 +18,11 @@ export const PARAGRAPH_SECONDS = 30; // a transcript paragraph ends with a sente
 export type Paragraph = [number, string];
 export interface Transcript {
   language: string;
-  auto: boolean; // auto-generated captions
+  auto: boolean; // auto-generated captions, or speech recognition
   paragraphs: Paragraph[];
+  // Where it comes from: a video's captions (also when not said), a
+  // podcast's own transcript, or Whisper on this server (transcriber.ts).
+  from?: 'captions' | 'podcast' | 'whisper';
 }
 
 const VIDEO_HOSTS = new Set([...YOUTUBE_HOSTS, 'music.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
@@ -89,19 +92,28 @@ export function captionTrack(player: unknown): Json | null {
 
 const baseLanguage = (code: string) => code.split('-')[0].toLowerCase();
 
-/** Caption lines (YouTube's json3 events) joined into paragraphs. A
- * paragraph ends with the first sentence that ends PARAGRAPH_SECONDS after
- * it began, or at twice that: auto-generated captions may have no full stops. */
+/** Caption lines (YouTube's json3 events) joined into paragraphs. */
 export function paragraphs(events: unknown[]): Paragraph[] {
-  const found: Paragraph[] = [];
-  let start: number | null = null;
-  let lines: string[] = [];
+  const lines: [number, string][] = [];
   for (const event of events) {
     if (!isObject(event)) continue;
     const segs = Array.isArray(event.segs) ? event.segs : [];
-    const text = segs.map((s) => (isObject(s) && typeof s.utf8 === 'string' ? s.utf8 : '')).join('').split(/\s+/).filter(Boolean).join(' ');
+    lines.push([Number(event.tStartMs ?? 0) / 1000, segs.map((s) => (isObject(s) && typeof s.utf8 === 'string' ? s.utf8 : '')).join('')]);
+  }
+  return joinLines(lines);
+}
+
+/** Timed lines ([seconds, text]) joined into paragraphs. A paragraph ends
+ * with the first sentence that ends PARAGRAPH_SECONDS after it began, or at
+ * twice that: auto-generated captions may have no full stops. */
+export function joinLines(timed: [number, string][]): Paragraph[] {
+  const found: Paragraph[] = [];
+  let start: number | null = null;
+  let lines: string[] = [];
+  for (const [at, raw] of timed) {
+    const text = raw.split(/\s+/).filter(Boolean).join(' ');
     if (!text) continue;
-    const seconds = Math.floor(Number(event.tStartMs ?? 0) / 1000);
+    const seconds = Math.max(0, Math.floor(Number.isFinite(at) ? at : 0));
     if (start === null) start = seconds;
     lines.push(text);
     const long = seconds - start;
@@ -113,6 +125,70 @@ export function paragraphs(events: unknown[]): Paragraph[] {
   }
   if (lines.length && start !== null) found.push([start, lines.join(' ')]);
   return found;
+}
+
+// --- podcasts' own transcripts (podcast:transcript in their feeds)
+
+/** Seconds from a cue time: 01:02:03.456, 02:03,456 or 2:03. */
+function cueSeconds(value: string): number {
+  const parts = value.trim().replace(',', '.').split(':');
+  return parts.reduce((total, part) => total * 60 + Number.parseFloat(part || '0'), 0);
+}
+
+/** Timed lines of a WebVTT or SubRip file: each cue's start and text, without
+ * tags (<v Speaker>, <i>) or cue settings. */
+export function cueLines(text: string): [number, string][] {
+  const lines: [number, string][] = [];
+  for (const block of text.replace(/\r\n?/g, '\n').split(/\n{2,}/)) {
+    const rows = block.split('\n');
+    const at = rows.findIndex((row) => row.includes('-->'));
+    if (at < 0) continue;
+    const start = cueSeconds(rows[at].split('-->')[0]);
+    const words = rows.slice(at + 1).join(' ').replace(/<[^>]*>/g, ' ');
+    lines.push([start, unescapeEntities(words)]);
+  }
+  return lines;
+}
+
+function unescapeEntities(text: string): string {
+  return text.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ');
+}
+
+/** Timed lines of a JSON transcript as podcasts publish them
+ * (podcastindex.org): {segments: [{startTime, body, speaker}]}. A speaker
+ * named in a segment starts its line, when it changes. */
+export function jsonLines(data: unknown): [number, string][] {
+  const segments = isObject(data) && Array.isArray(data.segments) ? data.segments : [];
+  const lines: [number, string][] = [];
+  let speaker = '';
+  for (const segment of segments) {
+    if (!isObject(segment) || typeof segment.body !== 'string') continue;
+    const who = typeof segment.speaker === 'string' ? segment.speaker.trim() : '';
+    const text = who && who !== speaker ? `${who}: ${segment.body}` : segment.body;
+    if (who) speaker = who;
+    lines.push([Number(segment.startTime ?? 0), text]);
+  }
+  return lines;
+}
+
+/** A podcast episode's transcript from the file its feed names. Throws
+ * FetchError. */
+export async function fetchPodcastTranscript(url: string, type: string, language = ''): Promise<Transcript> {
+  const file = await fetchUrl(url, MAX_FEED, { accept: `${type},*/*;q=0.5` });
+  const text = file.body.toString('utf8').replace(/^\uFEFF/, '');
+  let lines: [number, string][];
+  if (type === 'application/json') {
+    try {
+      lines = jsonLines(JSON.parse(text));
+    } catch {
+      throw new FetchError('The transcript could not be read');
+    }
+  } else {
+    lines = cueLines(text);
+  }
+  const found = joinLines(lines);
+  if (!found.length) throw new FetchError('The transcript is empty');
+  return { language, auto: false, paragraphs: found, from: 'podcast' };
 }
 
 /** A YouTube video's transcript, from its captions. Throws FetchError, also

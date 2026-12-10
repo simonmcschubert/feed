@@ -1,4 +1,5 @@
-// Programs Feed runs: Claude Code for summaries and topics, git for saves.
+// Programs Feed runs: Claude Code for summaries and topics, git for saves,
+// Whisper (through uv) for podcast transcripts.
 // Each runs with an argument list (never a shell), in its own process group
 // (stopped with what it started), with a time limit.
 
@@ -16,6 +17,7 @@ export interface RunOptions {
   seconds: number; // stopped after this long
   input?: string; // written to its stdin; none: stdin is closed
   env?: NodeJS.ProcessEnv;
+  onErr?: (text: string) => void; // stderr as it comes, for progress
 }
 
 function stop(child: ChildProcess): void {
@@ -57,7 +59,10 @@ export class Processes {
         stop(child);
       }, options.seconds * 1000);
       child.stdout?.on('data', (chunk: Buffer) => out.push(chunk));
-      child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => {
+        err.push(chunk);
+        options.onErr?.(chunk.toString('utf8'));
+      });
       child.stdin?.on('error', () => {}); // it may exit before reading everything
       child.on('error', (error) => {
         clearTimeout(timer);
