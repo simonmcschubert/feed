@@ -1412,8 +1412,9 @@ function renderUpdateSettings() {
 }
 
 // Settings opened: the version that runs, and whether main has something
-// new, looked up at most once a minute. An update already running (pressed
-// on another device, or before a reload) is waited for.
+// new, looked up each time (a git fetch, a second or so), so a change just
+// merged shows. An update already running (pressed on another device, or
+// before a reload) is waited for.
 async function loadUpdate() {
   try {
     state.update = await api('GET', '/api/update');
@@ -1422,7 +1423,7 @@ async function loadUpdate() {
   }
   renderUpdateSettings();
   if (state.update.updating) return void waitForUpdate(state.update.running?.sha);
-  if (state.update.enabled && (!state.update.checkedAt || Date.now() / 1000 - state.update.checkedAt > 60)) await checkUpdate();
+  if (state.update.enabled) await checkUpdate();
 }
 
 async function checkUpdate() {

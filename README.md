@@ -76,9 +76,9 @@ hand:
 ~/.local/share/feed/deploy/deploy   # git pull --ff-only, npm ci, restart
 ```
 
-Settings › Update shows the version that runs and, once Settings opens
-(at most once a minute) or **Check again** is pressed, the commits on `main`
-it does not run yet. **Update** runs the same `deploy/deploy` on the server:
+Settings › Update shows the version that runs and, each time Settings
+opens or **Check again** is pressed, the commits on `main` it does not run
+yet. **Update** runs the same `deploy/deploy` on the server:
 it restarts the service, and the page reloads by itself once the new
 version answers. A deploy that fails before the restart (`git pull`,
 `npm ci`) leaves the old version running, and Settings shows its error and
