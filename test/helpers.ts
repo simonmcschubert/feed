@@ -263,7 +263,7 @@ export class TestFeed {
     this.dir = dir;
   }
 
-  async start(options: { claude?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string; knowledgeRemote?: string | null } = {}): Promise<this> {
+  async start(options: { claude?: string | null; dev?: boolean; publicOrigin?: string | null; owner?: string | null; appDir?: string; knowledgeRemote?: string | null; updates?: boolean; repoDir?: string; deploy?: string } = {}): Promise<this> {
     network.allowPrivate = true;
     if (options.claude !== undefined) this.claude = options.claude;
     if (options.knowledgeRemote !== undefined) this.knowledgeRemote = options.knowledgeRemote;
@@ -271,8 +271,9 @@ export class TestFeed {
       {
         port: 0, dataDir: path.join(this.dir, 'data'), dev: options.dev ?? true, publicOrigin: options.publicOrigin ?? null,
         owner: options.owner ?? null, syncMinutes: 0, knowledgeDir: path.join(this.dir, 'knowledge'), knowledgeRemote: this.knowledgeRemote,
+        updates: options.updates ?? false,
       },
-      { findClaude: () => this.claude, log: (line) => this.logs.push(line), syncOnStart: false, appDir: options.appDir },
+      { findClaude: () => this.claude, log: (line) => this.logs.push(line), syncOnStart: false, appDir: options.appDir, repoDir: options.repoDir, deploy: options.deploy },
     );
     return this;
   }
@@ -394,4 +395,46 @@ export function knowledgeFile(bare: string, file: string): string | null {
 /** The commits of the bare repo's main branch, newest first: "author: subject". */
 export function knowledgeLog(bare: string): string[] {
   return git(['--git-dir', bare, 'log', '--format=%an: %s', 'main']).split('\n');
+}
+
+// --- the Update button: a bare repo stands in for GitHub, a clone of it for
+// Feed's checkout on minis-1, and a script for deploy/deploy.
+
+export interface UpdateRepos {
+  origin: string; // GitHub
+  checkout: string; // ~/.local/share/feed
+  other: string; // where new commits are made and pushed
+  deploy: string; // the stand-in for deploy/deploy
+  deploys: string; // a line per deploy run
+}
+
+/** A commit that changes notes.txt; its sha. */
+export function commit(cwd: string, subject: string): string {
+  fs.writeFileSync(path.join(cwd, 'notes.txt'), `${subject}\n`, { flag: 'a' });
+  git(['add', '-A'], cwd);
+  git(['commit', '--quiet', '-m', subject], cwd);
+  return git(['rev-parse', 'HEAD'], cwd);
+}
+
+/** The repos with one commit, First, on main; call isolateGit first. */
+export function updateRepos(dir: string): UpdateRepos {
+  const repos = {
+    origin: path.join(dir, 'origin.git'), checkout: path.join(dir, 'checkout'), other: path.join(dir, 'other'),
+    deploy: path.join(dir, 'deploy'), deploys: path.join(dir, 'deploys'),
+  };
+  git(['init', '--quiet', '--bare', '-b', 'main', repos.origin]);
+  git(['clone', '--quiet', repos.origin, repos.other]);
+  git(['checkout', '--quiet', '-B', 'main'], repos.other);
+  commit(repos.other, 'First');
+  git(['push', '--quiet', '-u', 'origin', 'main'], repos.other);
+  git(['clone', '--quiet', repos.origin, repos.checkout]);
+  deployScript(repos);
+  return repos;
+}
+
+/** A stand-in for deploy/deploy: pulls as it does, then writes `output` and
+ * exits with `code`; it restarts nothing. */
+export function deployScript(repos: UpdateRepos, code = 0, output = ''): void {
+  fs.writeFileSync(`${repos.deploy}-output`, output);
+  fs.writeFileSync(repos.deploy, `#!/usr/bin/env bash\nset -e\ngit pull --ff-only -q\necho ran >> "${repos.deploys}"\ncat "${repos.deploy}-output" >&2\nexit ${code}\n`, { mode: 0o755 });
 }

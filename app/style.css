@@ -1361,3 +1361,32 @@ textarea {
     display: none;
   }
 }
+
+/* Settings > Update */
+
+.update .changes {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.update .changes li {
+  margin: 2px 0;
+}
+
+.update .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.update .output pre {
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px;
+  background: var(--sunken);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

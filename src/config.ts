@@ -17,6 +17,7 @@ export interface Config {
   syncMinutes: number; // 0: sync only on start and when asked
   knowledgeDir: string; // the clone of the knowledge repo that Save writes to
   knowledgeRemote: string | null; // cloned when the clone is missing; null: never (--dev without one)
+  updates: boolean; // the Update button pulls main and restarts the service (deploy/deploy)
 }
 
 export class ConfigError extends Error {}
@@ -32,6 +33,8 @@ const USAGE = `Usage: node src/server.ts [options]
   --knowledge-remote URL
                        cloned into it when missing (FEED_KNOWLEDGE_REMOTE, default
                        ${DEFAULT_KNOWLEDGE_REMOTE}; with --dev none)
+  --updates            the Update button in Settings runs deploy/deploy: pulls main and
+                       restarts the service (FEED_UPDATES=1; deploy/feed.service sets it)
   --dev                development: localhost allowed, no Tailscale login needed (FEED_DEV=1)`;
 
 function stateDir(env: NodeJS.ProcessEnv): string {
@@ -69,6 +72,7 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
         'sync-every': { type: 'string' },
         'knowledge-dir': { type: 'string' },
         'knowledge-remote': { type: 'string' },
+        updates: { type: 'boolean' },
         dev: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -79,7 +83,9 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
     throw new ConfigError(`${(error as Error).message}\n\n${USAGE}`);
   }
   if (parsed.help) return 'help';
-  const dev = parsed.dev ?? ['1', 'true', 'yes'].includes((env.FEED_DEV ?? '').toLowerCase());
+  const yes = (value: string | undefined) => ['1', 'true', 'yes'].includes((value ?? '').toLowerCase());
+  const dev = parsed.dev ?? yes(env.FEED_DEV);
+  const updates = parsed.updates ?? yes(env.FEED_UPDATES);
   const port = number(parsed.port ?? env.FEED_PORT ?? String(DEFAULT_PORT), 'The port', 0, 65535);
   const syncMinutes = number(parsed['sync-every'] ?? env.FEED_SYNC_MINUTES ?? String(DEFAULT_SYNC_MINUTES), 'The minutes between syncs', 0, 10080);
   const dataDir = path.resolve(parsed.data ?? env.FEED_DATA ?? stateDir(env));
@@ -99,6 +105,7 @@ export function parseConfig(argv: string[], env: NodeJS.ProcessEnv = process.env
     syncMinutes,
     knowledgeDir,
     knowledgeRemote,
+    updates,
   };
 }
 

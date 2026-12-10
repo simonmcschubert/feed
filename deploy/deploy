@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Updates Feed on minis-1 to the newest main and restarts it:
 #   ~/.local/share/feed/deploy/deploy
+# Settings › Update in Feed runs this too. FEED_UNIT names another systemd
+# user service to restart (default feed), as a test copy of Feed has.
 set -euo pipefail
 
+unit="${FEED_UNIT:-feed}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 git pull --ff-only
 npm ci --omit=dev --no-audit --no-fund
 systemctl --user daemon-reload
-systemctl --user restart feed
+systemctl --user restart "$unit"
 sleep 2
-systemctl --user --no-pager --lines=5 status feed
+systemctl --user --no-pager --lines=5 status "$unit"

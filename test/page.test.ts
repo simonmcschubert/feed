@@ -12,7 +12,7 @@ import { JSDOM, type DOMWindow } from 'jsdom';
 import { APP_DIR } from '../src/app.ts';
 import { localDate } from '../src/knowledge.ts';
 import { clock } from '../src/store.ts';
-import { TestFeed, fakeClaude, tempDir } from './helpers.ts';
+import { TestFeed, commit, fakeClaude, git, isolateGit, tempDir, updateRepos } from './helpers.ts';
 
 const realFetch = globalThis.fetch;
 const realSetInterval = globalThis.setInterval;
@@ -479,4 +479,51 @@ test('the Discover tab while Claude scores: today’s list is being made, and sh
   await until(() => page.main.querySelectorAll('.items .pick').length === 1, 5000);
   assert.deepEqual(store.picks(localDate(clock.now())).map((p) => p.id), [fresh]);
   assert.ok(page.requests.filter((r) => r === 'POST /api/discover').length === 1, 'asked once; then it waited');
+});
+
+test('Settings › Update lists what is new on main; Update runs the deploy and shows how it went', async (t) => {
+  const dir = tempDir(t as unknown as { after: (fn: () => void) => void });
+  const env = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+  t.after(() => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  isolateGit(dir);
+  const repos = updateRepos(dir);
+  commit(repos.other, 'Add the Update button');
+  git(['push', '--quiet'], repos.other);
+  await feed.stop();
+  feed = await new TestFeed(path.join(dir, 'feed')).start({ updates: true, repoDir: repos.checkout, deploy: repos.deploy });
+
+  const page = await openPage('');
+  settings(page);
+  const section = () => page.main.querySelector('#update-settings')!;
+  await until(() => section().textContent!.includes('1 new change on main'));
+  assert.match(section().textContent!, /Running [0-9a-f]{7,} · First/);
+  assert.match(section().querySelector('.changes')!.textContent!, /^[0-9a-f]{7,} Add the Update button$/);
+  assert.ok(page.requests.includes('POST /api/update/check'));
+  const update = [...section().querySelectorAll('button')].find((b) => b.textContent === 'Update') as HTMLButtonElement;
+  assert.ok(update, section().innerHTML);
+
+  update.click();
+  await until(() => page.requests.includes('POST /api/update'));
+  assert.match(section().textContent!, /Updating…/);
+  // The stand-in for deploy/deploy pulls and restarts nothing: the page,
+  // asking for the version every 2 s, finds the old one, and says so.
+  await until(() => section().textContent!.includes('did not restart'), 8000);
+  assert.equal(fs.readFileSync(repos.deploys, 'utf8'), 'ran\n');
+  assert.equal(section().querySelector('button.primary')?.textContent, 'Update', 'it can be pressed again');
+});
+
+test('Settings › Update with updates off shows the version and how to update by hand, and checks nothing', async () => {
+  const page = await openPage('');
+  settings(page);
+  await until(() => page.requests.includes('GET /api/update'));
+  await until(() => page.main.querySelector('#update-settings')!.textContent!.includes('deploy/deploy'));
+  const text = page.main.querySelector('#update-settings')!.textContent!;
+  assert.match(text, /The Update button is on only on the server run as its service/);
+  assert.equal(page.main.querySelector('#update-settings button'), null);
+  assert.ok(!page.requests.includes('POST /api/update/check'));
 });

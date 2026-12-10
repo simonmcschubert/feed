@@ -14,6 +14,8 @@ Type=simple
 WorkingDirectory=%h/.local/share/feed
 Environment=FEED_PUBLIC_ORIGIN=https://minis-1.taildb80ab.ts.net:8443
 Environment=FEED_OWNER=simonmcschubert@github
+# The Update button in Settings runs deploy/deploy (pull main, npm ci, restart).
+Environment=FEED_UPDATES=1
 # Optional: CLAUDE_CONFIG_DIR (the Claude Code account summaries use),
 # FEED_SYNC_MINUTES, FEED_PORT. References only, no secrets in this repo.
 EnvironmentFile=-%h/.config/feed/env
