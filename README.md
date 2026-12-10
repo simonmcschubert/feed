@@ -18,7 +18,8 @@ Feed runs all the time on a home server (minis-1) and is opened over
 device of the owner. The server syncs every hour and when **Sync** is
 pressed, and makes the summaries in the background. It is the successor of
 [omarchy-feed](https://github.com/simonmcschubert/omarchy-feed), which ran
-on the laptop only while its window was open.
+on the laptop only while its window was open. omarchy-feed is archived
+since 10.12.2026.
 
 ![Feed](docs/feed-light.png)
 
@@ -120,6 +121,10 @@ Items, read marks, transcripts and summaries stay behind. With summaries on
 in omarchy-feed, they are then on in Feed too.
 
 From a checkout: `laptop/export-omarchy-feed [FEED_URL] [--dry-run]`.
+
+The import is a one-time move, done on 09.12.2026. omarchy-feed is
+archived; removing it with `~/.local/share/omarchy-feed/setup --remove`
+keeps its database, so the import still works afterwards.
 
 ## Use
 
