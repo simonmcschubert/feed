@@ -1305,7 +1305,7 @@ function videoReader(item) {
     h('p', { class: 'meta' }, meta.filter(Boolean).join(' · ')));
   if (podcast) {
     article.append(audioPlayer(item));
-    if (item.description) article.append(h('details', { class: 'show-notes' }, h('summary', {}, 'Show notes'), h('p', {}, item.description)));
+    if (item.notes) article.append(h('details', { class: 'show-notes' }, h('summary', {}, 'Show notes'), h('p', {}, item.notes)));
   }
   if (!transcript && podcast) {
     article.append(summarySection(item));

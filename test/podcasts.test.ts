@@ -158,7 +158,7 @@ describe('podcasts in Feed', () => {
     const four = await item((await byTitle('Four')).id);
     assert.deepEqual(four.transcript, { language: '', auto: false, paragraphs: [[1, 'Hello and welcome. Today: podcasts. That is all & more.']], from: 'podcast' });
     assert.deepEqual([four.summary, four.summary_state, four.audio_url, four.duration], ['A summary, from [0:12] on.', 'ready', `${web.url}/audio/four.mp3`, 3510]);
-    assert.equal(four.description, 'Show notes of Four.');
+    assert.equal(four.notes, 'Show notes of Four.');
 
     // Whisper for the others, newest first, at a low priority, its audio deleted after.
     assert.deepEqual(lines('uv-calls'), ['audio of three', 'audio of two']);
@@ -178,6 +178,14 @@ describe('podcasts in Feed', () => {
     await feed.summarized();
     assert.deepEqual([lines('uv-calls').length, lines('roles').length], [2, 3]);
     assert.equal(web.requests.filter((r) => r === '/audio/one.mp3').length, 0);
+  });
+
+  test('keeps the show notes whole for the reader', async () => {
+    const more = ' More.'.repeat(400);
+    web.pages.set('/podcast.xml', [200, 'application/rss+xml', podcastRss([EPISODES[2]]).replace('Show notes of Two.', `Show notes of Two.${more}`)]);
+    await feed.api('POST', '/api/sources', { url: `${web.url}/podcast.xml`, tier: 'discover' });
+    const [{ id }] = feed.feed.store.query<{ id: number }>("SELECT id FROM items WHERE title = 'Two'");
+    assert.equal((await item(id)).notes, `Show notes of Two.${more}`);
   });
 
   test('a failed transcription says why, is tried after the next syncs, three times, and again when asked for', async () => {
@@ -300,5 +308,34 @@ describe('saving an episode', () => {
     assert.ok(text.includes('title: "Two"\nkind: podcast\nsource: "Some Podcast"\n'), text);
     assert.ok(text.includes('\nnote: "Good one"\n'), text);
     assert.ok(text.endsWith('[0:00] Welcome to the show. Today: podcasts. That is all.\n'), text);
+  });
+
+  test('one in Following, saved and marked read while it waits for Whisper, goes first and is saved', async (t) => {
+    const dir = tempDir(t as never);
+    isolateGit(dir);
+    const bare = knowledgeRepo(dir);
+    const web = await new Web().listen();
+    const bin = path.join(dir, 'bin');
+    const feed = await new TestFeed(dir).start({ claude: fakeClaude(bin), uv: fakeUv(bin), knowledgeRemote: bare });
+    t.after(async () => {
+      await feed.stop();
+      await web.close();
+    });
+    const episodes = EPISODES.slice(1); // Three, Two, One: none with its own transcript
+    web.pages.set('/podcast.xml', [200, 'application/rss+xml', podcastRss(episodes)]);
+    for (const [, slug] of episodes) web.pages.set(`/audio/${slug}.mp3`, [200, 'audio/mpeg', `audio of ${slug}`]);
+    fs.writeFileSync(path.join(bin, 'uv-hold'), '');
+    await feed.api('POST', '/api/sources', { url: `${web.url}/podcast.xml` });
+    const ids = Object.fromEntries(feed.feed.store.query<{ id: number; title: string }>('SELECT id, title FROM items').map((i) => [i.title, i.id]));
+    // Whisper works on the newest episode; Two and One wait behind it.
+    for (let i = 0; i < 200 && feed.feed.transcriber.working !== ids.Three; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(feed.feed.transcriber.working, ids.Three);
+    await feed.api('POST', `/api/items/${ids.One}/save`, {});
+    await feed.api('POST', `/api/items/${ids.One}/read`, { read: true });
+    fs.unlinkSync(path.join(bin, 'uv-hold'));
+    await feed.saved();
+    assert.deepEqual(fs.readFileSync(path.join(bin, 'uv-calls'), 'utf8').split('\n').filter(Boolean), ['audio of three', 'audio of one', 'audio of two']);
+    const saved = await feed.api('GET', `/api/items/${ids.One}`);
+    assert.deepEqual([saved.summary_state, saved.save_state], ['ready', 'saved'], saved.save_error);
   });
 });

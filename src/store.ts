@@ -207,6 +207,7 @@ CREATE TABLE episodes (
   duration INTEGER,            -- seconds, as the feed says (itunes:duration)
   transcript_url TEXT,         -- the podcast's own transcript, tried once before Whisper
   transcript_type TEXT,
+  notes TEXT,                  -- the show notes, whole, as plain text
   transcribe_tries INTEGER NOT NULL DEFAULT 0,  -- failed transcriptions since it was last asked for
   transcribe_error TEXT
 );
@@ -616,8 +617,8 @@ export class Store {
         if (entry.kind === 'podcast' && entry.audio) {
           const a = entry.audio;
           this.run(
-            'INSERT INTO episodes (item_id, audio_url, audio_type, duration, transcript_url, transcript_type) VALUES (?, ?, ?, ?, ?, ?)',
-            [id, a.url, a.type, a.duration, a.transcript_url, a.transcript_type],
+            'INSERT INTO episodes (item_id, audio_url, audio_type, duration, transcript_url, transcript_type, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [id, a.url, a.type, a.duration, a.transcript_url, a.transcript_type, described || null],
           );
         }
         if (state === 'seen') return;
@@ -707,7 +708,7 @@ export class Store {
     const rows = this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.source_name,' +
         ' i.error, i.content, i.removed, i.opened_at, i.score, i.reason, (SELECT tier FROM sources WHERE id = i.source_id) AS tier,' +
-        ' v.transcript, v.transcript_error, e.audio_url, e.audio_type, e.duration, e.transcribe_error, i.description,' +
+        ' v.transcript, v.transcript_error, e.audio_url, e.audio_type, e.duration, e.transcribe_error, e.notes,' +
         ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
         ` COALESCE(v.summary_error, k.error) AS summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
         ` FROM items i${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,

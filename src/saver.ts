@@ -191,7 +191,7 @@ export class Saver {
       if (job.summary_state === 'failed') {
         throw new SaveError(`The episode could not be transcribed${job.transcribe_error ? `: ${job.transcribe_error}` : ''}`, true);
       }
-      if (job.summary_state !== 'waiting') this.store.askSummaryUnlessAsked(job.id);
+      this.store.askSummaryUnlessAsked(job.id); // asked for, so it goes first, also once read
       this.transcribe();
       return false;
     }
