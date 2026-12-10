@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
-import { REPO_DIR } from '../src/updater.ts';
+import { REPO_DIR, deployReason } from '../src/updater.ts';
 import { TestFeed, commit, deployScript as script, git as run, isolateGit, request, tempDir, updateRepos, type UpdateRepos } from './helpers.ts';
 
 let dir: string;
@@ -100,7 +100,7 @@ test('a deploy that fails leaves Feed running, with its error and output', async
   const f = await startFeed();
   commit(other, 'Second');
   git(other, 'push', '-q');
-  deployScript(1, 'npm error code ENOTFOUND\nnpm error network request failed\n');
+  deployScript(1, 'npm error code ENOTFOUND\nnpm error\nnpm error network request failed\nnpm error A complete log of this run can be found in: /x.log\n');
   await f.api('POST', '/api/update');
   const after = await afterUpdate(f);
   assert.equal(after.updating, false);
@@ -153,4 +153,11 @@ test('the real deploy script restarts the unit FEED_UNIT names, feed by default'
   assert.match(script, /unit="\$\{FEED_UNIT:-feed\}"/);
   assert.match(script, /systemctl --user restart "\$unit"/);
   assert.match(fs.readFileSync(path.join(REPO_DIR, 'deploy', 'feed.service'), 'utf8'), /^Environment=FEED_UPDATES=1$/m);
+});
+
+test('the reason a deploy failed: npm’s line that says why, else git’s, else the last line', () => {
+  const npm = 'npm error code EUSAGE\nnpm error\nnpm error `npm ci` can only install packages when your package.json and package-lock.json are in sync.\nnpm error A complete log of this run can be found in: /x.log\n';
+  assert.equal(deployReason({ out: 'Updating a..b\nFast-forward\n', err: npm, code: 1 }), 'npm error `npm ci` can only install packages when your package.json and package-lock.json are in sync.');
+  assert.equal(deployReason({ out: '', err: 'fatal: Not possible to fast-forward, aborting.\n', code: 128 }), 'fatal: Not possible to fast-forward, aborting.');
+  assert.equal(deployReason({ out: 'something\nFailed to restart feed.service: Unit not found.\n', err: '', code: 5 }), 'Failed to restart feed.service: Unit not found.');
 });

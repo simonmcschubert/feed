@@ -33,6 +33,13 @@ export interface UpdaterOptions {
 
 const now = () => Math.floor(Date.now() / 1000);
 
+/** Why deploy/deploy failed: npm's first line that says so (not its error
+ * code, nor where its log is), else git's line, else the last line. */
+export function deployReason(ran: Pick<Ran, 'err' | 'out' | 'code'>): string {
+  const lines = `${ran.err}\n${ran.out}`.split('\n').map((line) => line.trim());
+  return lines.find((line) => /^npm (error|ERR!) (?!code\b|errno\b|A complete log\b)\S/.test(line)) ?? gitReason(ran);
+}
+
 /** The checkout's version, update check and update. */
 export class Updater {
   readonly enabled: boolean;
@@ -156,7 +163,7 @@ export class Updater {
       // The deploy ended and this server still runs (a script that does
       // not restart it): it runs the old version.
       else if (ran.code === 0) done('The update ran, but Feed did not restart; restart it: systemctl --user restart feed', output);
-      else done(`The update failed: ${gitReason(ran)}`, output);
+      else done(`The update failed: ${deployReason(ran)}`, output);
     }, (error) => done(`The update failed: ${(error as Error).message}`));
     return null;
   }
