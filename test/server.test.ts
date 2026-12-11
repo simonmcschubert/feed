@@ -436,9 +436,42 @@ describe('videos: transcripts and summaries', () => {
     assert.equal(web.posted.length, 2);
   });
 
+  test('a network YouTube refuses: said plainly, the other videos wait, and the two days do not start', async () => {
+    channel();
+    const second = '<entry><id>yt:video:bbbbbbbbbbb</id><yt:videoId>bbbbbbbbbbb</yt:videoId><title>An older video</title>\n' +
+      '  <link rel="alternate" href="https://www.youtube.com/watch?v=bbbbbbbbbbb"/><published>2026-11-12T17:00:00+00:00</published></entry>\n</feed>';
+    web.pages.set('/videos.xml', [200, 'application/atom+xml', VIDEO_FEED.replace('</feed>', second)]);
+    const captions = '/api/timedtext?v=abcdefghijk&lang=en&fmt=json3';
+    web.pages.set(captions, [429, 'text/html', '<html><title>Sorry...</title>Your network may be sending automated queries.</html>']);
+    const asked = () => web.requests.filter((url) => url === captions).length;
+    await feed.api('POST', '/api/sync');
+    assert.equal(asked(), 1, 'after a refusal, the other video waits for the next sync');
+    const [newer, older] = await Promise.all((await feed.items()).map((i: { id: number }) => feed.api('GET', `/api/items/${i.id}`)));
+    assert.equal(newer.title, 'A video with captions');
+    assert.deepEqual([newer.transcript, newer.transcript_error, newer.first_failed],
+      [null, 'YouTube is refusing requests from this network for now (HTTP 429, too many requests)', null]);
+    assert.deepEqual([older.transcript, older.transcript_error, older.first_failed], [null, null, null]);
+    const now = clock.now;
+    const later = now() + 3 * 86400;
+    clock.now = () => later;
+    try {
+      await feed.api('POST', '/api/sync');
+      assert.equal(asked(), 2, 'tried again after two days: they had not started');
+      web.pages.set(captions, [200, 'application/json', CAPTIONS]);
+      await feed.api('POST', '/api/sync');
+    } finally {
+      clock.now = now;
+    }
+    assert.equal(asked(), 4);
+    for (const { id } of await feed.items()) {
+      const v = await feed.api('GET', `/api/items/${id}`);
+      assert.deepEqual([v.transcript?.paragraphs.length, v.transcript_error], [2, null]);
+    }
+  });
+
   test('why a video has no transcript', async () => {
     channel();
-    const { fetchTranscript } = await import('../src/transcripts.ts');
+    const { YouTubeBlocked, fetchTranscript } = await import('../src/transcripts.ts');
     const url = 'https://www.youtube.com/watch?v=abcdefghijk';
     const answers: [string | null, string, string][] = [
       [player('', 'LOGIN_REQUIRED'), CAPTIONS, 'YouTube says: This video is private'],
@@ -452,6 +485,12 @@ describe('videos: transcripts and summaries', () => {
       await assert.rejects(fetchTranscript(url), { message: error });
     }
     await assert.rejects(fetchTranscript('https://example.com/watch?v=abcdefghijk'), { message: 'Not a YouTube video' });
+    // YouTube refusing this network, for its player or for the captions.
+    const refused = (error: Error) => error instanceof YouTubeBlocked && error.message === 'YouTube is refusing requests from this network for now (HTTP 429, too many requests)';
+    web.pages.set('/api/timedtext?v=abcdefghijk&lang=en&fmt=json3', [429, 'text/html', 'Sorry...']);
+    await assert.rejects(fetchTranscript(url), refused);
+    web.pages.set('/youtubei/v1/player?prettyPrint=false', [429, 'text/html', 'Sorry...']);
+    await assert.rejects(fetchTranscript(url), refused);
   });
 
   test('summaries of new videos by themselves, by an isolated Claude Code with the server\'s account', async () => {

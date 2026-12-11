@@ -708,7 +708,7 @@ export class Store {
     const rows = this.query(
       'SELECT i.id, i.source_id, i.kind, i.state, i.title, i.url, i.published, i.added_at, i.read_at, i.source_name,' +
         ' i.error, i.content, i.removed, i.opened_at, i.score, i.reason, (SELECT tier FROM sources WHERE id = i.source_id) AS tier,' +
-        ' v.transcript, v.transcript_error, e.audio_url, e.audio_type, e.duration, e.transcribe_error, e.notes,' +
+        ' v.transcript, v.transcript_error, v.first_failed, e.audio_url, e.audio_type, e.duration, e.transcribe_error, e.notes,' +
         ' COALESCE(v.summary, a.summary) AS summary, COALESCE(v.summary_template, a.template) AS summary_template,' +
         ` COALESCE(v.summary_error, k.error) AS summary_error, ${Store.SUMMARY_STATE}, ${Store.REACTION_FIELDS}, s.note AS save_note` +
         ` FROM items i${Store.SUMMARY_JOINS}${Store.REACTION_JOINS} WHERE i.id = :id AND i.state != 'seen'`,
@@ -834,12 +834,14 @@ export class Store {
     });
   }
 
-  transcriptFailed(id: number, error: string): void {
+  /** Keeps why a video has no transcript. A try that does not count (YouTube
+   * refusing this network) does not start its TRANSCRIPT_DAYS. */
+  transcriptFailed(id: number, error: string, counts = true): void {
     this.run(
       "INSERT INTO videos (item_id, transcript_error, first_failed) SELECT id, ?, ? FROM items WHERE id = ? AND state = 'video'" +
         ' ON CONFLICT (item_id) DO UPDATE SET transcript_error = excluded.transcript_error,' +
         ' first_failed = COALESCE(videos.first_failed, excluded.first_failed) WHERE videos.transcript IS NULL',
-      [error, clock.now(), id],
+      [error, counts ? clock.now() : null, id],
     );
   }
 
