@@ -936,6 +936,7 @@ main {
   background: var(--surface);
   border-radius: 6px;
   font: 14px/1.5 var(--mono);
+  overflow-wrap: anywhere; /* a long address in an error */
 }
 
 /* A video in the reader: its summary, then its transcript. */

@@ -318,8 +318,13 @@ dub, so the audio's language decides. It asks YouTube the way its Android
 app does, as the web player's captions now need a token. Captions can come
 hours after an upload, so a video without them is tried again at each sync
 for two days. A video with no captions at all (some music, for example) has
-no transcript. YouTube changes these details now and then; when transcripts
-stop coming, a Feed update fixes it.
+no transcript. Feed asks for one video's captions at a time. When YouTube
+refuses the network for a while (HTTP 429, Google's "your network may be
+sending automated queries", which other devices on the same connection can
+cause too), the reader says so, the other videos wait for the next sync, and
+each sync tries again until YouTube answers; the two days start only then.
+YouTube changes these details now and then; when transcripts stop coming, a
+Feed update fixes it.
 
 Summaries need Claude Code on the server, installed and logged in (Feed
 looks for `claude` on the `PATH` and in `~/.local/bin`). They are always

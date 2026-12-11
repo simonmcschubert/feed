@@ -3,7 +3,7 @@
 // not, so Feed asks as that app does (as youtube-transcript-api and yt-dlp
 // do too). YouTube changes these details now and then.
 
-import { FetchError, YOUTUBE_HOSTS, fetchUrl } from './fetch.ts';
+import { FetchError, YOUTUBE_HOSTS, fetchUrl, type FetchOptions, type Fetched } from './fetch.ts';
 import { MAX_FEED, MAX_PAGE } from './feeds.ts';
 
 // Tests point these at a stand-in.
@@ -14,6 +14,25 @@ export const youtube = {
   watch: 'https://www.youtube.com/watch', // a video's page: its date (links added by hand)
 };
 export const PARAGRAPH_SECONDS = 30; // a transcript paragraph ends with a sentence after this
+
+/** YouTube refuses this network for a while (HTTP 429, Google's "Sorry…
+ * your network may be sending automated queries"), for every video. It
+ * says nothing about the video, so it does not count as a try (sync.ts). */
+export class YouTubeBlocked extends FetchError {
+  constructor() {
+    super('YouTube is refusing requests from this network for now (HTTP 429, too many requests)', 429);
+  }
+}
+
+/** fetchUrl, for YouTube: a 429 throws YouTubeBlocked. */
+async function askYouTube(url: string, limit: number, options: FetchOptions): Promise<Fetched> {
+  try {
+    return await fetchUrl(url, limit, options);
+  } catch (error) {
+    if (error instanceof FetchError && error.status === 429) throw new YouTubeBlocked();
+    throw error;
+  }
+}
 
 export type Paragraph = [number, string];
 export interface Transcript {
@@ -192,12 +211,13 @@ export async function fetchPodcastTranscript(url: string, type: string, language
 }
 
 /** A YouTube video's transcript, from its captions. Throws FetchError, also
- * for a video that has no captions (yet). */
+ * for a video that has no captions (yet); YouTubeBlocked when YouTube
+ * refuses this network. */
 export async function fetchTranscript(url: string): Promise<Transcript> {
   const id = videoId(url);
   if (!id) throw new FetchError('Not a YouTube video');
   const body = Buffer.from(JSON.stringify({ context: { client: youtube.client }, videoId: id }));
-  const answer = await fetchUrl(youtube.player, MAX_PAGE, { accept: 'application/json', data: body });
+  const answer = await askYouTube(youtube.player, MAX_PAGE, { accept: 'application/json', data: body });
   let player: Json;
   try {
     player = JSON.parse(answer.body.toString('utf8'));
@@ -212,7 +232,7 @@ export async function fetchTranscript(url: string): Promise<Transcript> {
   const captionUrl = new URL(track.baseUrl, youtube.player);
   captionUrl.searchParams.delete('fmt');
   captionUrl.searchParams.append('fmt', 'json3');
-  const captions = await fetchUrl(captionUrl.href, MAX_FEED, { accept: 'application/json' });
+  const captions = await askYouTube(captionUrl.href, MAX_FEED, { accept: 'application/json' });
   let found: Paragraph[];
   try {
     const parsed = JSON.parse(captions.body.toString('utf8'));

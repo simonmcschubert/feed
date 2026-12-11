@@ -220,7 +220,7 @@ async function refreshReader() {
   return true;
 }
 
-const VIDEO_FIELDS = ['transcript', 'transcript_error', 'transcribe_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
+const VIDEO_FIELDS = ['transcript', 'transcript_error', 'first_failed', 'transcribe_error', 'summary', 'summary_template', 'summary_error', 'summary_state'];
 
 // A video or a podcast episode: a transcript and a summary, no article.
 const isMedia = (item) => item?.kind === 'video' || item?.kind === 'podcast';
@@ -1312,8 +1312,10 @@ function videoReader(item) {
     return article;
   }
   if (!transcript) {
+    // A try that did not count (YouTube refusing this network) starts no two days.
+    const again = item.first_failed ? 'Feed tries again during the next syncs, for two days.' : 'Feed tries again at each sync until YouTube answers.';
     article.append(h('p', { class: 'notice' }, item.transcript_error
-      ? `No transcript: ${item.transcript_error}. Feed tries again during the next syncs, for two days.`
+      ? `No transcript: ${item.transcript_error}. ${again}`
       : 'The transcript is fetched during the next sync (r).'));
     return article;
   }

@@ -9,7 +9,7 @@ import { MAX_PAGE, fetchEntries, headInfo, pageTitle } from './feeds.ts';
 import { localDate } from './knowledge.ts';
 import { Lock, mapLimit } from './limit.ts';
 import { ADDED, KEEP_READ_DAYS, clock, type Store } from './store.ts';
-import { fetchPodcastTranscript, fetchTranscript } from './transcripts.ts';
+import { YouTubeBlocked, fetchPodcastTranscript, fetchTranscript } from './transcripts.ts';
 
 const WORKERS = 6;
 const CLEANERS = 3;
@@ -50,6 +50,7 @@ export async function sync(store: Store, sourceIds: number[] | null = null): Pro
     }
   });
 
+  const transcripts = store.transcriptsToFetch();
   await Promise.all([
     mapLimit(store.pagesToFetch(), WORKERS, async (item) => {
       try {
@@ -62,22 +63,41 @@ export async function sync(store: Store, sourceIds: number[] | null = null): Pro
         store.pageFailed(item.id, error.message);
       }
     }),
-    mapLimit(store.transcriptsToFetch(), WORKERS, async (item) => {
+    mapLimit(transcripts.filter((t) => t.kind === 'podcast'), WORKERS, async (item) => {
       try {
-        store.transcriptFetched(item.id, item.kind === 'podcast'
-          ? await steps.fetchPodcastTranscript(item.transcript_url!, item.transcript_type ?? '')
-          : await steps.fetchTranscript(item.url));
+        store.transcriptFetched(item.id, await steps.fetchPodcastTranscript(item.transcript_url!, item.transcript_type ?? ''));
       } catch (error) {
         if (!(error instanceof FetchError)) throw error;
         store.transcriptFailed(item.id, error.message);
       }
     }),
+    // One at a time, as YouTube refuses a network that asks too fast; once
+    // it refuses, the others wait for the next sync.
+    (async () => {
+      for (const item of transcripts.filter((t) => t.kind !== 'podcast')) {
+        if (!(await videoTranscript(store, item.id, item.url))) break;
+      }
+    })(),
   ]);
 
   const { saved, failed } = await saveArticles(store);
   store.prune(clock.now() - KEEP_READ_DAYS * 86400);
   store.expire(clock.now(), localDate(clock.now())); // Discover items nobody touched
   return { added, errors, saved, failed };
+}
+
+/** Fetches a video's transcript and keeps it, or why there is none. False
+ * when YouTube refuses this network: then the try does not count. */
+export async function videoTranscript(store: Store, id: number, url: string): Promise<boolean> {
+  try {
+    store.transcriptFetched(id, await steps.fetchTranscript(url));
+  } catch (error) {
+    if (!(error instanceof FetchError)) throw error;
+    const blocked = error instanceof YouTubeBlocked;
+    store.transcriptFailed(id, error.message, !blocked);
+    return !blocked;
+  }
+  return true;
 }
 
 /** Cleans up the articles waiting for it and saves them with their images. */

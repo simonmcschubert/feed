@@ -10,7 +10,7 @@ import { MAX_PAGE, cleanText, headInfo, pageTitle, parseDate, platformOf, siteOf
 import { ValidationError } from './importer.ts';
 import type { Store } from './store.ts';
 import type { Summarizer } from './summarizer.ts';
-import { cleanAndSave, steps } from './sync.ts';
+import { cleanAndSave, videoTranscript } from './sync.ts';
 import { videoId, youtube } from './transcripts.ts';
 
 export const MAX_LINK = 4000; // characters of an address
@@ -293,24 +293,13 @@ export class Links {
     if (item && !item.summary) {
       if (item.kind === 'video') {
         this.store.askSummaryUnlessAsked(id);
-        if (!item.transcript) await this.fetchTranscript(id, item.url as string);
+        if (!item.transcript) await videoTranscript(this.store, id, item.url as string);
       } else if (item.summary_state !== 'waiting') {
         this.store.askArticleSummary(id, null);
       }
       this.summarizer.wake();
     }
     return { id, existing: true };
-  }
-
-  /** As a sync fetches it; without captions, the syncs of the next two days
-   * try again. With its transcript, a summary asked for is made. */
-  private async fetchTranscript(id: number, url: string): Promise<void> {
-    try {
-      this.store.transcriptFetched(id, await steps.fetchTranscript(url));
-    } catch (error) {
-      if (!(error instanceof FetchError)) throw error;
-      this.store.transcriptFailed(id, error.message);
-    }
   }
 
   private async addVideo(link: Link): Promise<Added> {
@@ -321,7 +310,9 @@ export class Links {
       key: link.key, kind: 'video', title: info.title, url: link.url, published: info.published,
       source_name: info.channel, site: 'youtube.com', platform: 'youtube', raw: null,
     });
-    await this.fetchTranscript(id, link.url);
+    // As a sync fetches it: without captions, the syncs of the next two days
+    // try again. With its transcript, a summary asked for is made.
+    await videoTranscript(this.store, id, link.url);
     this.summarizer.wake();
     this.log(`link: added video ${id} (${link.url})`);
     return { id, existing: false };

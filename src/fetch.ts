@@ -12,7 +12,14 @@ import net from 'node:net';
 import zlib from 'node:zlib';
 import type { LookupFunction } from 'node:net';
 
-export class FetchError extends Error {}
+export class FetchError extends Error {
+  status: number | null; // the HTTP status of a refusal, as 429
+
+  constructor(message: string, status: number | null = null) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
 export const TIMEOUT_MS = 15_000;
@@ -185,7 +192,7 @@ function request(url: URL, limit: number, accept: string, data: Buffer | undefin
       }
       if (status < 200 || status >= 300) {
         response.resume();
-        fail(new FetchError(`HTTP ${status} from ${url.href}`));
+        fail(new FetchError(`HTTP ${status} from ${url.href}`, status));
         return;
       }
       // The limit counts the unpacked size, too.
